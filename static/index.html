@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%23f5a623'/></svg>" />
+  <title>Switchboard Nine — 1989 Blackout Voice Mystery</title>
+  <style>
+    :root {
+      --bg: #0b0906;
+      --panel: #14100a;
+      --panel-2: #1c160d;
+      --border: #3a2b17;
+      --amber: #f5a623;
+      --amber-dim: #9e6b18;
+      --mint: #38d39f;
+      --red: #ff5744;
+      --text: #f3e4c7;
+      --muted: #9f8a67;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 18px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .title h1 {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 15px;
+      letter-spacing: 0.1em;
+      color: var(--amber);
+      text-transform: uppercase;
+    }
+    .title span { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+    .strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-family: var(--mono); font-size: 11px; }
+    .badge {
+      padding: 4px 9px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+    .badge.clock { color: var(--red); border-color: rgba(255,87,68,0.45); font-weight: 700; }
+    .badge.mint { color: var(--mint); border-color: rgba(56,211,159,0.45); }
+    button {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 6px 10px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--amber); }
+    button.amber { background: #382509; border-color: var(--amber); color: #ffe5b4; }
+    button.danger { background: #3a140f; border-color: var(--red); color: #ffd7d1; }
+    main {
+      display: grid;
+      grid-template-columns: 330px 1fr 340px;
+      gap: 12px;
+      padding: 12px 16px;
+    }
+    @media (max-width: 1180px) { main { grid-template-columns: 1fr; } }
+    .col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .card-hd {
+      padding: 8px 12px;
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: var(--mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      color: var(--amber);
+      letter-spacing: 0.06em;
+    }
+    .card-bd { padding: 10px 12px; }
+    svg.patch {
+      width: 100%;
+      height: 185px;
+      background: #080604;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      display: block;
+    }
+    .line-box {
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: #0e0b07;
+      margin-bottom: 8px;
+      cursor: pointer;
+    }
+    .line-box.active { border-color: var(--mint); box-shadow: inset 0 0 12px rgba(56,211,159,0.12); }
+    .meter-track { height: 6px; background: #261c0f; border-radius: 3px; overflow: hidden; margin-top: 5px; }
+    .meter-fill { height: 100%; background: var(--amber); transition: width 0.25s; }
+    .feed {
+      height: 310px;
+      overflow-y: auto;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .wire-panel {
+      display: none;
+      margin-top: 8px;
+      max-height: 175px;
+      overflow-y: auto;
+      padding: 8px 10px;
+      background: #060503;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: #ffcf75;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .wire-panel.open { display: block; }
+    .ev {
+      padding: 6px 8px;
+      border-left: 3px solid var(--border);
+      background: #0d0a06;
+    }
+    .ev.caller { border-left-color: var(--amber); }
+    .ev.agent { border-left-color: var(--mint); }
+    .ev.config { border-left-color: #60a5fa; background: #0c121b; }
+    .ev.barge { border-left-color: var(--red); background: #220e0c; }
+    .ev .meta { font-size: 10px; color: var(--muted); display: flex; justify-content: space-between; margin-bottom: 2px; }
+    .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    input[type="text"] {
+      flex: 1;
+      min-width: 140px;
+      padding: 7px 10px;
+      background: #080604;
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 4px;
+      font-family: var(--sans);
+    }
+    .crt-reply {
+      min-height: 58px;
+      padding: 9px 11px;
+      background: #070503;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: #ffdd9e;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .clue-pill {
+      padding: 7px 9px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      margin-bottom: 6px;
+      font-size: 11.5px;
+    }
+    .clue-pill.unlocked { border-color: var(--mint); background: #0c1712; }
+    .clue-pill.locked { opacity: 0.45; }
+    dialog {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--amber);
+      border-radius: 6px;
+      padding: 16px;
+      max-width: 420px;
+      width: 92%;
+    }
+    dialog::backdrop { background: rgba(0,0,0,0.75); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title">
+      <h1>Switchboard Nine // Nov 14, 1989 · 23:41 EST</h1>
+      <span>Twilio ConversationRelay Mid-Call Voice Swap &amp; Persistent Blackout Mystery</span>
+    </div>
+    <div class="strip">
+      <span class="badge clock" id="clockBadge">BATTERY: 10:00</span>
+      <span class="badge mint" id="lineBadge">ACTIVE: LINE 1 · MARA</span>
+      <span class="badge" id="ttftBadge">TTFT: -- ms</span>
+      <button id="resetCaseBtn">Reset Case</button>
+      <button class="amber" id="openOutboundBtn">Outbound PSTN Call</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="col">
+      <div class="card">
+        <div class="card-hd">
+          <span>Analog Patch Bay</span>
+          <span id="hudConn">LIVE</span>
+        </div>
+        <div class="card-bd">
+          <svg class="patch" viewBox="0 0 100 70" id="patchSvg"></svg>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>Extensions (Click or DTMF 1-3)</span>
+          <span>ELEVENLABS v4</span>
+        </div>
+        <div class="card-bd" id="linesContainer"></div>
+      </div>
+    </section>
+
+    <section class="col">
+      <div class="card">
+        <div class="card-hd">
+          <span>Switchboard Wiretap &amp; Voice Config Log</span>
+          <div class="row">
+            <button id="toggleWireBtn" style="padding:2px 7px;">Show Wire JSON</button>
+            <span id="callerIdView">CALLER: +15550198901</span>
+          </div>
+        </div>
+        <div class="card-bd">
+          <div class="feed" id="feed"></div>
+          <pre class="wire-panel" id="wireJsonLog">// Waiting for ConversationRelay /ws/sim frames...</pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>Operator Handset Simulator (/ws/sim)</span>
+          <span id="simState" style="color:var(--muted);">OFF HOOK</span>
+        </div>
+        <div class="card-bd" style="display:flex;flex-direction:column;gap:8px;">
+          <div class="row">
+            <input type="text" id="callerPhoneInput" value="SIM-CASE-1989" style="max-width:155px;font-family:var(--mono);font-size:12px;" title="Simulator Session ID for callback persistence" />
+            <button class="amber" id="connectBtn">Pick Up Line</button>
+            <button id="micBtn">Speak</button>
+            <label style="font-family:var(--mono);font-size:11px;display:flex;align-items:center;gap:4px;">
+              <input type="checkbox" id="ttsToggle" /> TTS
+            </label>
+            <label style="font-family:var(--mono);font-size:11px;display:flex;align-items:center;gap:4px;">
+              <input type="checkbox" id="sfxToggle" checked /> SFX
+            </label>
+            <button class="danger" id="bargeBtn" disabled>Interrupt / Pressure</button>
+          </div>
+          <div class="row">
+            <button data-dtmf="1">DTMF 1: Mara</button>
+            <button data-dtmf="2">DTMF 2: Hal</button>
+            <button data-dtmf="3">DTMF 3: June</button>
+            <button data-dtmf="*">DTMF *: Recap</button>
+            <button class="danger" data-dtmf="0">DTMF 0: Lockout</button>
+          </div>
+          <div class="row">
+            <button class="preset" data-text="Mara, tell me when Relay 4 tripped and whether brass cabinet key 4B is still on your desk hook.">Q: Mara / Key 4B</button>
+            <button class="preset" data-text="Hal, June's magnetic log says physical key 4B opened Bay B at 23:39. Explain your wet raincoat story.">Q: Hal / Bay B Lie</button>
+            <button class="preset" data-text="June, calm down and check the strip chart timestamp when Relay 4 opened versus lightning.">Q: June / Strip Chart</button>
+          </div>
+          <div class="row">
+            <input type="text" id="promptInput" placeholder="Interrogate active line..." disabled />
+            <button class="amber" id="sendBtn" disabled>Transmit</button>
+          </div>
+          <div class="crt-reply" id="replyBox">Click "Pick Up Line" to connect a stateful Twilio ConversationRelay WebSocket session. Hang up and call back with the same Caller ID to resume clues.</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="col">
+      <div class="card">
+        <div class="card-hd">
+          <span>Evidence Board (8 Clues)</span>
+          <span id="clueCount">0/8</span>
+        </div>
+        <div class="card-bd" id="cluesBoard"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>Contradictions &amp; Lockout Verdict</span>
+          <span id="contraCount">0/3</span>
+        </div>
+        <div class="card-bd" id="contrasBoard"></div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="outboundDialog">
+    <h3 style="margin-top:0;font-family:var(--mono);color:var(--amber);">Ring PSTN Phone to Switchboard Nine</h3>
+    <p style="font-size:12px;color:var(--muted);">Initiates a Twilio PSTN outbound demonstration call (North American +1 numbers) bridged to Switchboard Nine ConversationRelay.</p>
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      <input type="text" id="outboundPhone" placeholder="+14155550101 (US/CA E.164)" />
+      <input type="password" id="outboundToken" placeholder="Operator Demo Token" />
+      <label style="font-size:11px;color:var(--muted);display:flex;align-items:flex-start;gap:6px;">
+        <input type="checkbox" id="outboundConsent" style="margin-top:2px;" />
+        <span>I confirm I own or have explicit recipient consent to dial this phone number for a demo call.</span>
+      </label>
+      <div id="outboundMsg" style="font-family:var(--mono);font-size:11px;color:var(--amber);"></div>
+      <div class="row" style="justify-content:flex-end;">
+        <button id="closeOutBtn">Close</button>
+        <button class="amber" id="sendOutBtn">Dial</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script>
+    const CHARS = {
+      1: { name: "Mara Vance", role: "Chief Grid Dispatcher", y: 16, pitch: 1.08, rate: 1.03 },
+      2: { name: "Hal Okafor", role: "Substation 9 Engineer", y: 35, pitch: 0.76, rate: 0.94 },
+      3: { name: "June Park", role: "Telemetry Archivist", y: 54, pitch: 1.24, rate: 1.12 },
+    };
+    const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+    const feedEl = document.getElementById("feed");
+    const wireEl = document.getElementById("wireJsonLog");
+    const replyBox = document.getElementById("replyBox");
+    let hudWs = null;
+    let callWs = null;
+    let replyBuf = "";
+    let activeLine = 1;
+    let clueCatalog = {};
+    let contraCatalog = {};
+    let currentCaseToken = "";
+    let currentSimCallerId = "SIM-CASE-1989";
+    const wireLines = [];
+
+    function escapeHtml(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function redactWirePayload(val) {
+      if (Array.isArray(val)) return val.map(redactWirePayload);
+      if (val && typeof val === "object") {
+        const out = {};
+        for (const [k, v] of Object.entries(val)) {
+          out[k] = /token|secret|auth|password/i.test(k) ? "[REDACTED]" : redactWirePayload(v);
+        }
+        return out;
+      }
+      return val;
+    }
+
+    function logWire(dir, payload) {
+      const ts = new Date().toISOString().slice(11, 23);
+      const safe = typeof payload === "string" ? payload : JSON.stringify(redactWirePayload(payload));
+      wireLines.push(`[${ts}] ${dir} ${safe}`);
+      if (wireLines.length > 40) wireLines.shift();
+      if (wireEl) {
+        wireEl.textContent = wireLines.join("\n");
+        wireEl.scrollTop = wireEl.scrollHeight;
+      }
+    }
+
+    function sendWsFrame(payload) {
+      if (!callWs || callWs.readyState !== WebSocket.OPEN) return;
+      logWire("TX ->", payload);
+      callWs.send(JSON.stringify(payload));
+    }
+
+    function logFeed(cls, head, body, right = "") {
+      const d = document.createElement("div");
+      d.className = `ev ${cls}`;
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      const sLeft = document.createElement("span");
+      sLeft.textContent = String(head ?? "");
+      const sRight = document.createElement("span");
+      sRight.textContent = String(right ?? "");
+      meta.appendChild(sLeft);
+      meta.appendChild(sRight);
+      const bodyDiv = document.createElement("div");
+      bodyDiv.textContent = String(body ?? "");
+      d.appendChild(meta);
+      d.appendChild(bodyDiv);
+      feedEl.appendChild(d);
+      feedEl.scrollTop = feedEl.scrollHeight;
+    }
+
+    function fmtClock(sec) {
+      const s = Math.max(0, Number(sec || 0));
+      const m = String(Math.floor(s / 60)).padStart(2, "0");
+      const r = String(s % 60).padStart(2, "0");
+      return `BATTERY: ${m}:${r}`;
+    }
+
+    function renderSession(sess) {
+      if (!sess) return;
+      document.getElementById("clockBadge").textContent = fmtClock(sess.remaining_seconds);
+      const rawLine = Number(sess.active_line || 1);
+      activeLine = CHARS[rawLine] ? rawLine : 1;
+      const line = activeLine;
+      document.getElementById("lineBadge").textContent = `ACTIVE: LINE ${line} · ${CHARS[activeLine].name.split(" ")[0].toUpperCase()}`;
+      document.getElementById("callerIdView").textContent = `CALLER: ${sess.caller_id}`;
+
+      const svg = document.getElementById("patchSvg");
+      const targetY = CHARS[line].y;
+      let s = `
+        <rect x="6" y="25" width="22" height="20" rx="3" fill="#1b140a" stroke="#f5a623" stroke-width="0.6" />
+        <text x="17" y="34" text-anchor="middle" fill="#f5a623" font-size="3.4" font-family="monospace">CALLER</text>
+        <text x="17" y="39.5" text-anchor="middle" fill="#9f8a67" font-size="2.7" font-family="monospace">PATCH</text>
+        <circle cx="28" cy="35" r="2.2" fill="#38d39f" />
+        <path d="M 28 35 C 48 35, 50 ${targetY}, 66 ${targetY}" fill="none" stroke="#38d39f" stroke-width="1.3" />
+      `;
+      for (const [num, ch] of Object.entries(CHARS)) {
+        const active = Number(num) === line;
+        const stroke = active ? "#38d39f" : "#3a2b17";
+        s += `
+          <circle cx="66" cy="${ch.y}" r="2.1" fill="${active ? "#38d39f" : "#4a371e"}" />
+          <rect x="69" y="${ch.y - 6}" width="27" height="12" rx="2" fill="#17120a" stroke="${stroke}" stroke-width="0.6" />
+          <text x="82.5" y="${ch.y - 0.8}" text-anchor="middle" fill="${active ? "#38d39f" : "#f3e4c7"}" font-size="3.2" font-family="monospace">L${num} ${ch.name.split(" ")[0].toUpperCase()}</text>
+          <text x="82.5" y="${ch.y + 3.8}" text-anchor="middle" fill="#9f8a67" font-size="2.3" font-family="monospace">${active ? "CONNECTED" : "STANDBY"}</text>
+        `;
+      }
+      svg.innerHTML = s;
+
+      const stress = sess.stress || {};
+      document.getElementById("linesContainer").innerHTML = Object.entries(CHARS).map(([num, ch]) => {
+        const st = Math.max(0, Math.min(100, Number(stress[num] ?? 25) || 0));
+        return `
+          <div class="line-box ${Number(num) === line ? "active" : ""}" onclick="sendDtmf('${num}')">
+            <div class="row" style="justify-content:space-between;font-family:var(--mono);font-size:11px;">
+              <strong>LINE ${num}: ${escapeHtml(ch.name)}</strong>
+              <span style="color:${st >= 70 ? "var(--red)" : "var(--amber)"}">STRESS ${st}%</span>
+            </div>
+            <div style="font-size:11px;color:var(--muted);">${escapeHtml(ch.role)}</div>
+            <div class="meter-track"><div class="meter-fill" style="width:${st}%;background:${st >= 70 ? "var(--red)" : "var(--amber)"}"></div></div>
+          </div>
+        `;
+      }).join("");
+
+      const foundClues = new Map((sess.clues || []).map((c) => [c.clue_id, c]));
+      document.getElementById("clueCount").textContent = `${foundClues.size}/8`;
+      document.getElementById("cluesBoard").innerHTML = Object.entries(clueCatalog).map(([cid, meta]) => {
+        const hit = foundClues.get(cid);
+        return `
+          <div class="clue-pill ${hit ? "unlocked" : "locked"}">
+            <strong style="font-family:var(--mono);color:${hit ? "var(--mint)" : "var(--amber)"}">${escapeHtml(cid)}: ${escapeHtml(meta.title)}</strong>
+            <div style="color:var(--muted);margin-top:2px;">${escapeHtml(hit ? meta.fact : "Locked — interrogate suspects")}</div>
+          </div>
+        `;
+      }).join("");
+
+      const foundContras = new Map((sess.contradictions || []).map((x) => [x.contradiction_id, x]));
+      document.getElementById("contraCount").textContent = `${foundContras.size}/3`;
+      let contraHtml = Object.entries(contraCatalog).map(([xid, meta]) => {
+        const hit = foundContras.get(xid);
+        return `
+          <div class="clue-pill ${hit ? "unlocked" : "locked"}">
+            <strong style="font-family:var(--mono);color:${hit ? "var(--mint)" : "var(--amber)"}">${escapeHtml(xid)}: ${escapeHtml(meta.title)}</strong>
+            <div style="color:var(--muted);margin-top:2px;">${escapeHtml(hit ? hit.summary : "Unproven contradiction")}</div>
+          </div>
+        `;
+      }).join("");
+
+      if (sess.verdict) {
+        contraHtml += `
+          <div class="clue-pill" style="border-color:${sess.verdict.solved ? "var(--mint)" : "var(--red)"};background:#121b14;margin-top:8px;">
+            <strong style="font-family:var(--mono);">${escapeHtml(sess.verdict.grade)}</strong>
+            <div style="margin-top:3px;">${escapeHtml(sess.verdict.narrative)}</div>
+          </div>
+        `;
+      }
+      document.getElementById("contrasBoard").innerHTML = contraHtml;
+    }
+
+    function openCallLine(onReady) {
+      const caller = document.getElementById("callerPhoneInput").value.trim() || "SIM-CASE-1989";
+      callWs = new WebSocket(`${wsProto}//${location.host}/ws/sim`);
+      callWs.onopen = () => {
+        document.getElementById("simState").textContent = "ON LINE";
+        document.getElementById("simState").style.color = "var(--mint)";
+        document.getElementById("connectBtn").textContent = "Hang Up";
+        document.getElementById("promptInput").disabled = false;
+        document.getElementById("sendBtn").disabled = false;
+        document.getElementById("bargeBtn").disabled = false;
+        const sid = "SB-" + Math.random().toString(16).slice(2, 8).toUpperCase();
+        sendWsFrame({
+          type: "setup",
+          sessionId: "VX-" + sid,
+          callSid: sid,
+          from: currentSimCallerId || caller,
+          caseToken: currentCaseToken || "",
+          to: "+15550101989",
+          callType: "WEB_SIMULATOR",
+          direction: "inbound",
+        });
+        replyBox.textContent = "November 14, 1989. Sector 9 backup batteries hold ten minutes. Ask Mara on Line 1, or switch extensions with DTMF 1-3.";
+        if (typeof onReady === "function") onReady();
+      };
+      callWs.onclose = () => {
+        document.getElementById("simState").textContent = "OFF HOOK";
+        document.getElementById("simState").style.color = "var(--muted)";
+        document.getElementById("connectBtn").textContent = "Pick Up Line";
+        document.getElementById("promptInput").disabled = true;
+        document.getElementById("sendBtn").disabled = true;
+        document.getElementById("bargeBtn").disabled = true;
+      };
+      callWs.onmessage = (ev) => {
+        const m = JSON.parse(ev.data);
+        if (m.type === "session_ready") {
+          currentCaseToken = m.caseToken || "";
+          currentSimCallerId = m.callerId || currentSimCallerId;
+          document.getElementById("callerPhoneInput").value = currentSimCallerId;
+          logWire("RX <-", { type: "session_ready", callerId: m.callerId, caseToken: "[REDACTED]" });
+          hudRetryMs = 1000;
+          if (hudWs) {
+            try { hudWs.onclose = null; hudWs.close(); } catch (_) {}
+          }
+          connectHud();
+          return;
+        }
+        if (m.type !== "text" || m.last || !replyBuf) {
+          logWire("RX <-", m);
+        }
+        if (m.type === "text") {
+          if (!m.last) {
+            replyBuf += m.token;
+            replyBox.textContent = replyBuf;
+          } else {
+            speakText(replyBuf);
+            replyBuf = "";
+          }
+        } else if (m.type === "config") {
+          logFeed("config", "CR VOICE SWITCH", `${m.language.voice}`);
+        } else if (m.type === "play") {
+          if (document.getElementById("sfxToggle")?.checked && m.source) {
+            new Audio(m.source).play().catch(() => {});
+          }
+          logFeed("config", "CR SOUND EFFECT", m.source);
+        }
+      };
+    }
+
+    function ensureLineConnected(callback) {
+      if (callWs && callWs.readyState === WebSocket.OPEN) {
+        callback();
+        return;
+      }
+      if (callWs && callWs.readyState === WebSocket.CONNECTING) {
+        const prev = callWs.onopen;
+        callWs.onopen = () => {
+          if (prev) prev();
+          callback();
+        };
+        return;
+      }
+      openCallLine(callback);
+    }
+
+    function sendDtmf(digit) {
+      ensureLineConnected(() => {
+        replyBuf = "";
+        sendWsFrame({ type: "dtmf", digit: String(digit) });
+      });
+    }
+    window.sendDtmf = sendDtmf;
+
+    let hudRetryMs = 1000;
+    function connectHud() {
+      const qs = (currentSimCallerId && currentCaseToken)
+        ? `?caller=${encodeURIComponent(currentSimCallerId)}&token=${encodeURIComponent(currentCaseToken)}`
+        : "";
+      hudWs = new WebSocket(`${wsProto}//${location.host}/ws/hud${qs}`);
+      hudWs.onopen = () => {
+        hudRetryMs = 1000;
+        document.getElementById("hudConn").textContent = "HUD LIVE";
+      };
+      hudWs.onclose = () => {
+        document.getElementById("hudConn").textContent = "RETRYING";
+        const jitter = Math.floor(Math.random() * 500);
+        setTimeout(connectHud, hudRetryMs + jitter);
+        hudRetryMs = Math.min(30000, hudRetryMs * 2);
+      };
+      hudWs.onmessage = (ev) => {
+        const m = JSON.parse(ev.data);
+        if (m.clueCatalog) clueCatalog = m.clueCatalog;
+        if (m.contradictionCatalog) contraCatalog = m.contradictionCatalog;
+        if (m.session) renderSession(m.session);
+
+        if (m.type === "voice_switched") {
+          const nextLine = Number(m.line);
+          if (CHARS[nextLine]) activeLine = nextLine;
+          logFeed("config", "VOICE CONFIG SWAP", `Line ${m.line} -> ${m.character} (${m.voice})`);
+        } else if (m.type === "caller_final") {
+          logFeed("caller", "CALLER", m.text);
+        } else if (m.type === "agent_token") {
+          if (m.ttftMs) document.getElementById("ttftBadge").textContent = `TTFT: ${m.ttftMs} ms`;
+        } else if (m.type === "agent_done") {
+          if (m.ttftMs) document.getElementById("ttftBadge").textContent = `TTFT: ${m.ttftMs} ms`;
+          logFeed("agent", m.character || "SWITCHBOARD", m.fullText, m.ttftMs ? `${m.ttftMs}ms TTFT` : "");
+        } else if (m.type === "barge_in") {
+          logFeed("barge", "BARGE-IN +10 STRESS", `Cut off after: "${m.utteranceUntilInterrupt}" (Stress: ${m.newStress}%)`);
+        } else if (m.type === "tool_call") {
+          logFeed("config", `EVIDENCE ENGINE: ${m.tool}`, JSON.stringify(m.result));
+        }
+      };
+    }
+
+    function speakText(txt) {
+      if (!document.getElementById("ttsToggle").checked || !("speechSynthesis" in window)) return;
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(txt);
+      const prof = CHARS[activeLine] || CHARS[1];
+      u.pitch = prof.pitch;
+      u.rate = prof.rate;
+      window.speechSynthesis.speak(u);
+    }
+
+    document.getElementById("connectBtn").onclick = () => {
+      if (callWs && callWs.readyState === WebSocket.OPEN) {
+        callWs.close();
+        return;
+      }
+      openCallLine();
+    };
+
+    function sendTurn(txt) {
+      if (!callWs || callWs.readyState !== WebSocket.OPEN || !txt.trim()) return;
+      replyBuf = "";
+      replyBox.textContent = "...";
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      sendWsFrame({ type: "prompt", voicePrompt: txt.trim(), lang: "en-US", last: true, turnState: "end" });
+    }
+
+    document.getElementById("sendBtn").onclick = () => {
+      const inp = document.getElementById("promptInput");
+      sendTurn(inp.value);
+      inp.value = "";
+    };
+    document.getElementById("promptInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") document.getElementById("sendBtn").click();
+    });
+    document.querySelectorAll("[data-dtmf]").forEach((b) => {
+      b.onclick = () => sendDtmf(b.dataset.dtmf);
+    });
+    document.querySelectorAll(".preset").forEach((b) => {
+      b.onclick = () => ensureLineConnected(() => sendTurn(b.dataset.text));
+    });
+    document.getElementById("bargeBtn").onclick = () => {
+      if (!callWs || callWs.readyState !== WebSocket.OPEN) return;
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      sendWsFrame({
+        type: "interrupt",
+        utteranceUntilInterrupt: replyBox.textContent.slice(0, 44),
+        durationUntilInterruptMs: 380,
+      });
+      replyBuf = "";
+    };
+    document.getElementById("toggleWireBtn").onclick = () => {
+      const open = wireEl.classList.toggle("open");
+      document.getElementById("toggleWireBtn").textContent = open ? "Hide Wire JSON" : "Show Wire JSON";
+    };
+    document.getElementById("micBtn").onclick = () => {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        alert("Browser SpeechRecognition unavailable here; type or use quick prompts.");
+        return;
+      }
+      ensureLineConnected(() => {
+        const rec = new SR();
+        rec.lang = "en-US";
+        rec.onresult = (e) => sendTurn(e.results[0][0].transcript);
+        rec.start();
+      });
+    };
+    document.getElementById("resetCaseBtn").onclick = async () => {
+      const targetId = currentSimCallerId || document.getElementById("callerPhoneInput").value.trim() || "SIM-CASE-1989";
+      if (!currentCaseToken) {
+        logFeed("config", "RESET BLOCKED", "Pick Up Line first to initialize simulator session token.");
+        return;
+      }
+      const resetRes = await fetch(`/api/case/${encodeURIComponent(targetId)}/reset`, {
+        method: "POST",
+        headers: { "X-Case-Token": currentCaseToken },
+      });
+      if (resetRes.ok) {
+        const rd = await resetRes.json();
+        currentCaseToken = rd.caseToken || "";
+        if (rd.session) renderSession(rd.session);
+        hudRetryMs = 1000;
+        if (hudWs) {
+          try { hudWs.onclose = null; hudWs.close(); } catch (_) {}
+        }
+        connectHud();
+        feedEl.innerHTML = "";
+        wireLines.length = 0;
+        wireEl.textContent = "// Case reset";
+      } else {
+        logFeed("config", "RESET FAILED", `HTTP ${resetRes.status}`);
+      }
+    };
+
+    const dlg = document.getElementById("outboundDialog");
+    document.getElementById("openOutboundBtn").onclick = () => dlg.showModal();
+    document.getElementById("closeOutBtn").onclick = () => dlg.close();
+    document.getElementById("sendOutBtn").onclick = async () => {
+      const to = document.getElementById("outboundPhone").value.trim();
+      const opToken = document.getElementById("outboundToken").value.trim();
+      const consent = document.getElementById("outboundConsent").checked;
+      if (!consent) {
+        document.getElementById("outboundMsg").textContent = "Confirm recipient consent first.";
+        return;
+      }
+      const res = await fetch("/api/outbound-call", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(opToken ? { "X-Operator-Token": opToken } : {}),
+        },
+        body: JSON.stringify({ to, consent }),
+      });
+      const d = await res.json();
+      document.getElementById("outboundMsg").textContent = d.ok ? `Dialing ${d.callSid}` : (d.detail || JSON.stringify(d));
+    };
+
+    connectHud();
+  </script>
+</body>
+</html>
