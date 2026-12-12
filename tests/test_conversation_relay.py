@@ -182,7 +182,7 @@ def test_barge_in_raises_stress_and_truncates_history(tmp_path: Path) -> None:
 
 
 def test_verbal_switch_extension_swaps_prompt_and_outbound_identity(tmp_path: Path) -> None:
-    cfg = Settings(db_path=str(tmp_path / "sb_switch.db"), require_twilio_signature=False)
+    cfg = Settings(db_path=str(tmp_path / "sb_switch.db"), require_twilio_signature=False, public_base_url="https://switchboard.test")
     fake = FakeMysteryLLM()
     app = create_app(cfg, llm_override=fake)
 
@@ -227,7 +227,7 @@ def test_verbal_switch_extension_swaps_prompt_and_outbound_identity(tmp_path: Pa
             _recv_until_last(ws_anon2)
         # Two-client simulator takeover isolation & token-gated resume
         with client.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://switchboard-voice.94-237-97-125.sslip.io"}
+            "/ws/sim", headers={"Origin": "https://switchboard.test"}
         ) as ws_sim_a:
             ws_sim_a.send_json({"type": "setup", "callSid": "SB-SIM-A", "from": "+14158907777"})
             ready_a = ws_sim_a.receive_json()
@@ -239,7 +239,7 @@ def test_verbal_switch_extension_swaps_prompt_and_outbound_identity(tmp_path: Pa
 
         # Client B tries to hijack Client A's SIM ID without valid caseToken -> forced new isolated SIM ID
         with client.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://switchboard-voice.94-237-97-125.sslip.io"}
+            "/ws/sim", headers={"Origin": "https://switchboard.test"}
         ) as ws_sim_b:
             ws_sim_b.send_json({"type": "setup", "callSid": "SB-SIM-B", "from": sim_a_id, "caseToken": "wrong"})
             ready_b = ws_sim_b.receive_json()
@@ -250,7 +250,7 @@ def test_verbal_switch_extension_swaps_prompt_and_outbound_identity(tmp_path: Pa
 
         # Non-ASCII caseToken in WS setup fails closed to a fresh isolated SIM- session (never TypeError 500)
         with client.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://switchboard-voice.94-237-97-125.sslip.io"}
+            "/ws/sim", headers={"Origin": "https://switchboard.test"}
         ) as ws_nonascii:
             ws_nonascii.send_json({"type": "setup", "callSid": "SB-SIM-NA", "from": sim_a_id, "caseToken": "tökén-é"})
             ready_na = ws_nonascii.receive_json()
@@ -258,7 +258,7 @@ def test_verbal_switch_extension_swaps_prompt_and_outbound_identity(tmp_path: Pa
 
         # Client A reconnects WITH sim_a_id + sim_a_token -> resumes Line 3
         with client.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://switchboard-voice.94-237-97-125.sslip.io"}
+            "/ws/sim", headers={"Origin": "https://switchboard.test"}
         ) as ws_sim_a2:
             ws_sim_a2.send_json({"type": "setup", "callSid": "SB-SIM-A2", "from": sim_a_id, "caseToken": sim_a_token})
             ready_a2 = ws_sim_a2.receive_json()
@@ -281,7 +281,7 @@ def test_verbal_switch_extension_swaps_prompt_and_outbound_identity(tmp_path: Pa
         assert rot_resp.status_code == 200
         assert app.state.db.authorize_and_resume_sim_session(sim_a_id, sim_a_token, "SB-STALE") is None
         with client.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://switchboard-voice.94-237-97-125.sslip.io"}
+            "/ws/sim", headers={"Origin": "https://switchboard.test"}
         ) as ws_stale:
             ws_stale.send_json({"type": "setup", "callSid": "SB-STALE-2", "from": sim_a_id, "caseToken": sim_a_token})
             ready_stale = ws_stale.receive_json()
@@ -323,18 +323,18 @@ async def test_surrogate_ws_setup_hud_allowlist_and_multiconnection_races(tmp_pa
         Settings(
             db_path=str(tmp_path / "surr.db"),
             require_twilio_signature=False,
-            public_base_url="https://switchboard-voice.94-237-97-125.sslip.io",
+            public_base_url="https://switchboard.test",
         ),
         llm_override=FakeMysteryLLM(),
     )
     with TestClient(app) as client:
         with client.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://switchboard-voice.94-237-97-125.sslip.io"}
+            "/ws/sim", headers={"Origin": "https://switchboard.test"}
         ) as ws1:
             ws1.send_json({"type": "setup", "callSid": "SB-SUR-1", "from": "SIM-SEED"})
             ready1 = ws1.receive_json()
         with client.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://switchboard-voice.94-237-97-125.sslip.io"}
+            "/ws/sim", headers={"Origin": "https://switchboard.test"}
         ) as ws2:
             # Raw JSON \ud800 decodes to an unpaired surrogate str in Python; must fail closed to a fresh SIM session
             ws2.send_text('{"type": "setup", "callSid": "SB-SUR-2", "from": "' + ready1["callerId"] + '", "caseToken": "\\ud800"}')
@@ -633,7 +633,7 @@ async def test_surrogate_ws_setup_hud_allowlist_and_multiconnection_races(tmp_pa
 
     # JSON 1e309, 5000-digit integer, deep nesting, simulator server callSid isolation,
     # zero stale HUD frames from tool/close/failed setup
-    with TestClient(create_app(Settings(db_path=str(tmp_path / "sb_inf.db"), require_twilio_signature=False, public_base_url="https://switchboard-voice.94-237-97-125.sslip.io"), llm_override=FakeMysteryLLM())) as c_inf:
+    with TestClient(create_app(Settings(db_path=str(tmp_path / "sb_inf.db"), require_twilio_signature=False, public_base_url="https://switchboard.test"), llm_override=FakeMysteryLLM())) as c_inf:
         with c_inf.websocket_connect("/ws/call") as ws_inf:
             ws_inf.send_json({"type": "setup", "callSid": "SB-INF-1", "from": "+15550107777"})
             ws_inf.send_text('{"type": "interrupt", "utteranceUntilInterrupt": "inf", "durationUntilInterruptMs": 1e309}')
@@ -642,14 +642,16 @@ async def test_surrogate_ws_setup_hud_allowlist_and_multiconnection_races(tmp_pa
             ws_inf.send_json({"type": "dtmf", "digit": "2"})
             assert ws_inf.receive_json()["type"] == "play"
         # /ws/sim ignores client-supplied CA-LIVE-123 callSid and assigns server-generated SIM-...
-        with c_inf.websocket_connect("/ws/sim", headers={"Origin": "https://switchboard-voice.94-237-97-125.sslip.io"}) as ws_sim_id, c_inf.websocket_connect("/ws/hud") as ws_hud_id:
+        with c_inf.websocket_connect("/ws/sim", headers={"Origin": "https://switchboard.test"}) as ws_sim_id, c_inf.websocket_connect("/ws/hud") as ws_hud_id:
             snap = ws_hud_id.receive_json()
             assert snap["type"] == "snapshot"
             ws_sim_id.send_json({"type": "setup", "callSid": "CA-LIVE-123", "from": "SIM-ANY"})
             ready_sim = ws_sim_id.receive_json()
             assert ready_sim["type"] == "session_ready"
             ev_setup = ws_hud_id.receive_json()
-            assert ev_setup["callSid"].startswith("SIM-") and ev_setup["callSid"] != "CA-LIVE-123"
+            assert ev_setup["type"] == "call_setup" and "callSid" not in ev_setup
+            stored_sid = c_inf.app.state.db.get_session(ready_sim["callerId"])["last_call_sid"]
+            assert stored_sid.startswith("SIM-") and stored_sid != "CA-LIVE-123"
 
     # Stale tool execution (with real on_state_change) & stale close() emit ZERO HUD frames
     tool_hud_zero: list[dict] = []
@@ -697,9 +699,9 @@ async def test_surrogate_ws_setup_hud_allowlist_and_multiconnection_races(tmp_pa
 
     # 8. /ws/sim lone surrogate sessionId (\ud800) initializes cleanly, _emit_hud scrubs NaN/inf/surrogates,
     # and HubManager asyncio.Lock prevents delayed gen-1 HUD delivery after POST /reset gen-2 snapshot
-    with TestClient(create_app(Settings(db_path=str(tmp_path / "sb_surr_sid.db"), require_twilio_signature=False, public_base_url="https://switchboard-voice.94-237-97-125.sslip.io"), llm_override=FakeMysteryLLM())) as c_surr_sid:
+    with TestClient(create_app(Settings(db_path=str(tmp_path / "sb_surr_sid.db"), require_twilio_signature=False, public_base_url="https://switchboard.test"), llm_override=FakeMysteryLLM())) as c_surr_sid:
         with c_surr_sid.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://switchboard-voice.94-237-97-125.sslip.io"}
+            "/ws/sim", headers={"Origin": "https://switchboard.test"}
         ) as ws_surr_sid:
             ws_surr_sid.send_text('{"type": "setup", "sessionId": "\\ud800", "from": "SIM-SURR-SID"}')
             ready_surr = ws_surr_sid.receive_json()
@@ -967,6 +969,7 @@ async def test_surrogate_ws_setup_hud_allowlist_and_multiconnection_races(tmp_pa
     await hub_overflow.connect(fast_ov_ws)  # type: ignore[arg-type]
     ov_sess = c_db1.create_unique_sim_session("SB-OVERFLOW")
     ov_cid, ov_tok = ov_sess["caller_id"], ov_sess["reset_token"]
+    stalled_queue = hub_overflow._clients[stalled_ov_ws].queue
     t1 = time.perf_counter()
     rst_ov = await hub_overflow.broadcast_reset_snapshot(
         db=c_db1,
@@ -985,7 +988,7 @@ async def test_surrogate_ws_setup_hud_allowlist_and_multiconnection_races(tmp_pa
         ) is True
         await asyncio.sleep(0)
     elapsed_ov = time.perf_counter() - t1
-    assert elapsed_ov < 0.15  # far below 10.0s timeout, proving eviction came strictly from queue overflow
+    assert stalled_queue.full() and elapsed_ov < 2.0  # queue saturated well before the 10s send timeout
     assert stalled_ov_ws not in hub_overflow.connections
     assert stalled_ov_ws.closed is True
     assert fast_ov_ws in hub_overflow.connections

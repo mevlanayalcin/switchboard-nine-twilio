@@ -28,7 +28,7 @@
 
   <!-- Header -->
   <text x="48" y="54" fill="#f5a623" font-family="JetBrains Mono, monospace" font-size="26" font-weight="700">SWITCHBOARD NINE — 1989 BLACKOUT VOICE ARCHITECTURE</text>
-  <text x="48" y="80" fill="#9f8a67" font-family="JetBrains Mono, monospace" font-size="14">CONVERSATIONRELAY DYNAMIC CONFIG · PLAY AUDIO · BARGE-IN STRESS · CALLER-ID SQLITE CALLBACKS</text>
+  <text x="48" y="80" fill="#9f8a67" font-family="JetBrains Mono, monospace" font-size="14">CONVERSATIONRELAY DYNAMIC CONFIG · PLAY AUDIO · BARGE-IN STRESS · SQLITE CASE MEMORY</text>
   <rect x="920" y="34" width="232" height="34" rx="6" fill="#382509" stroke="#f5a623" stroke-width="1.5"/>
   <text x="1036" y="56" text-anchor="middle" fill="#ffe5b4" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700">TRACK 2 · VOICE-FIRST NPC</text>
 
@@ -36,7 +36,7 @@
   <rect x="48" y="135" width="230" height="190" rx="10" fill="#14100a" stroke="#f5a623" stroke-width="2"/>
   <text x="163" y="167" text-anchor="middle" fill="#f5a623" font-family="JetBrains Mono, monospace" font-size="14" font-weight="700">NIGHT OPERATOR</text>
   <text x="163" y="198" text-anchor="middle" fill="#f3e4c7" font-family="Inter, sans-serif" font-size="15" font-weight="600">PSTN / Handset Sim</text>
-  <text x="163" y="222" text-anchor="middle" fill="#9f8a67" font-family="Inter, sans-serif" font-size="12.5">Keyed by Normalized Caller ID</text>
+  <text x="163" y="222" text-anchor="middle" fill="#9f8a67" font-family="Inter, sans-serif" font-size="12.5">Verified or call-scoped ID</text>
   <line x1="70" y1="242" x2="256" y2="242" stroke="#3a2b17"/>
   <text x="163" y="266" text-anchor="middle" fill="#38d39f" font-family="JetBrains Mono, monospace" font-size="12">DTMF 1 · 2 · 3 : Patch Line</text>
   <text x="163" y="288" text-anchor="middle" fill="#38d39f" font-family="JetBrains Mono, monospace" font-size="12">DTMF * : Board  |  0 : Lockout</text>
@@ -62,25 +62,25 @@
   <text x="690" y="247" fill="#f5a623" font-family="Inter, sans-serif" font-size="13.5" font-weight="600">Line 2 · Hal Okafor (Engineer)</text>
   <text x="690" y="269" fill="#f5a623" font-family="Inter, sans-serif" font-size="13.5" font-weight="600">Line 3 · June Park (Archivist)</text>
   <line x1="690" y1="286" x2="936" y2="286" stroke="#3a2b17"/>
-  <text x="690" y="310" fill="#38d39f" font-family="JetBrains Mono, monospace" font-size="11.5">Callback Resume Recap on setup(from)</text>
+  <text x="690" y="310" fill="#38d39f" font-family="JetBrains Mono, monospace" font-size="11.5">Verified callback recap</text>
   <text x="690" y="332" fill="#ff5744" font-family="JetBrains Mono, monospace" font-size="11.5">Truncates history at interrupt offset</text>
   <text x="690" y="354" fill="#9f8a67" font-family="JetBrains Mono, monospace" font-size="11.5">Battery Countdown: 10:00 (-22s/turn)</text>
 
   <!-- Node 4: Vertex AI + 5 Evidence Tools -->
   <rect x="668" y="450" width="290" height="180" rx="10" fill="#14100a" stroke="#38d39f" stroke-width="2"/>
   <text x="813" y="481" text-anchor="middle" fill="#38d39f" font-family="JetBrains Mono, monospace" font-size="14" font-weight="700">VERTEX AI + 5 CASE TOOLS</text>
-  <text x="813" y="507" text-anchor="middle" fill="#f3e4c7" font-family="JetBrains Mono, monospace" font-size="12.5">gemini-3.1-flash-lite SSE Stream</text>
+  <text x="813" y="507" text-anchor="middle" fill="#f3e4c7" font-family="JetBrains Mono, monospace" font-size="12.5">Gemini streaming + fallback</text>
   <line x1="690" y1="523" x2="936" y2="523" stroke="#3a2b17"/>
   <text x="690" y="546" fill="#f3e4c7" font-family="JetBrains Mono, monospace" font-size="11.5">reveal_clue(C1..C8)</text>
   <text x="690" y="566" fill="#f3e4c7" font-family="JetBrains Mono, monospace" font-size="11.5">log_contradiction(X1..X3)</text>
   <text x="690" y="586" fill="#f3e4c7" font-family="JetBrains Mono, monospace" font-size="11.5">adjust_suspect_stress(+delta)</text>
-  <text x="690" y="606" fill="#f3e4c7" font-family="JetBrains Mono, monospace" font-size="11.5">switch_extension · submit_verdict</text>
+  <text x="690" y="606" fill="#f3e4c7" font-family="JetBrains Mono, monospace" font-size="11.5">switch_extension · submit_final_verdict</text>
 
   <!-- Node 5: SQLite WAL Caller-ID Persistence -->
   <rect x="336" y="450" width="275" height="180" rx="10" fill="#14100a" stroke="#60a5fa" stroke-width="2"/>
   <text x="473" y="481" text-anchor="middle" fill="#60a5fa" font-family="JetBrains Mono, monospace" font-size="14" font-weight="700">SQLITE WAL PERSISTENCE</text>
   <text x="473" y="509" text-anchor="middle" fill="#f3e4c7" font-family="Inter, sans-serif" font-size="14" font-weight="600">Hang Up &amp; Call Back Continuity</text>
-  <text x="473" y="536" text-anchor="middle" fill="#9f8a67" font-family="JetBrains Mono, monospace" font-size="12">Keyed by E.164 Caller ID</text>
+  <text x="473" y="536" text-anchor="middle" fill="#9f8a67" font-family="JetBrains Mono, monospace" font-size="12">Verified ID or case token</text>
   <text x="473" y="562" text-anchor="middle" fill="#38d39f" font-family="JetBrains Mono, monospace" font-size="12">Saved: Active Line · Stress Meters</text>
   <text x="473" y="585" text-anchor="middle" fill="#38d39f" font-family="JetBrains Mono, monospace" font-size="12">Saved: C1-C8 · X1-X3 · Verdict Grade</text>
   <text x="473" y="608" text-anchor="middle" fill="#f5a623" font-family="JetBrains Mono, monospace" font-size="12">Broadcasts /ws/hud CRT Board</text>
@@ -90,7 +90,7 @@
   <text x="163" y="481" text-anchor="middle" fill="#f5a623" font-family="JetBrains Mono, monospace" font-size="14" font-weight="700">1989 CRT HUD</text>
   <text x="163" y="514" text-anchor="middle" fill="#f3e4c7" font-family="Inter, sans-serif" font-size="14" font-weight="600">SVG Patch-Cord Diagram</text>
   <text x="163" y="540" text-anchor="middle" fill="#9f8a67" font-family="JetBrains Mono, monospace" font-size="12">Suspect Stress Meters (0-100%)</text>
-  <text x="163" y="566" text-anchor="middle" fill="#38d39f" font-family="JetBrains Mono, monospace" font-size="12">Live Clues &amp; Contradictions</text>
+  <text x="163" y="566" text-anchor="middle" fill="#38d39f" font-family="JetBrains Mono, monospace" font-size="12">Private evidence board</text>
   <text x="163" y="592" text-anchor="middle" fill="#ff5744" font-family="JetBrains Mono, monospace" font-size="12">Local WAV SFX + Wire JSON</text>
   <text x="163" y="615" text-anchor="middle" fill="#9f8a67" font-family="JetBrains Mono, monospace" font-size="11.5">/api/case/{id} &amp; reset</text>
 
@@ -104,13 +104,13 @@
   <text x="1074" y="311" text-anchor="middle" fill="#9f8a67" font-family="Inter, sans-serif" font-size="12">3 Cross Contradictions</text>
   <line x1="1016" y1="333" x2="1132" y2="333" stroke="#3a2b17"/>
   <text x="1074" y="375" text-anchor="middle" fill="#60a5fa" font-family="JetBrains Mono, monospace" font-size="20" font-weight="700">2 WAV SFX</text>
-  <text x="1074" y="396" text-anchor="middle" fill="#9f8a67" font-family="Inter, sans-serif" font-size="12">Real CR "play" Frames</text>
+  <text x="1074" y="396" text-anchor="middle" fill="#9f8a67" font-family="Inter, sans-serif" font-size="12">Relay play messages</text>
   <line x1="1016" y1="418" x2="1132" y2="418" stroke="#3a2b17"/>
-  <text x="1074" y="460" text-anchor="middle" fill="#ff5744" font-family="JetBrains Mono, monospace" font-size="20" font-weight="700">571 MS</text>
-  <text x="1074" y="481" text-anchor="middle" fill="#9f8a67" font-family="Inter, sans-serif" font-size="12">Measured Live WSS TTFT</text>
+  <text x="1074" y="460" text-anchor="middle" fill="#ff5744" font-family="JetBrains Mono, monospace" font-size="20" font-weight="700">STREAM</text>
+  <text x="1074" y="481" text-anchor="middle" fill="#9f8a67" font-family="Inter, sans-serif" font-size="12">Time to first token</text>
   <line x1="1016" y1="503" x2="1132" y2="503" stroke="#3a2b17"/>
-  <text x="1074" y="545" text-anchor="middle" fill="#f3e4c7" font-family="JetBrains Mono, monospace" font-size="20" font-weight="700">5/5 PASS</text>
-  <text x="1074" y="566" text-anchor="middle" fill="#9f8a67" font-family="Inter, sans-serif" font-size="12">Pytest + GitHub CI</text>
+  <text x="1074" y="545" text-anchor="middle" fill="#f3e4c7" font-family="JetBrains Mono, monospace" font-size="20" font-weight="700">TESTS</text>
+  <text x="1074" y="566" text-anchor="middle" fill="#9f8a67" font-family="Inter, sans-serif" font-size="12">pytest suite</text>
 
   <!-- Arrows -->
   <line x1="278" y1="227" x2="332" y2="227" stroke="#f5a623" stroke-width="2.5" marker-end="url(#arrowAmber)"/>
@@ -121,7 +121,7 @@
 
   <!-- Footer -->
   <rect x="48" y="672" width="1104" height="76" rx="8" fill="#14100a" stroke="#3a2b17"/>
-  <text x="72" y="704" fill="#f5a623" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700">PUBLIC DEPLOYMENT:</text>
-  <text x="242" y="704" fill="#f3e4c7" font-family="JetBrains Mono, monospace" font-size="13">https://switchboard-voice.94-237-97-125.sslip.io  ·  wss://switchboard-voice.94-237-97-125.sslip.io/ws/call</text>
+  <text x="72" y="704" fill="#f5a623" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700">CALL ROUTES:</text>
+  <text x="242" y="704" fill="#f3e4c7" font-family="JetBrains Mono, monospace" font-size="13">POST /twiml  ·  WSS /ws/call  ·  Browser simulation: /ws/sim</text>
   <text x="72" y="730" fill="#9f8a67" font-family="JetBrains Mono, monospace" font-size="12">OPEN SOURCE REPOSITORY (MIT): https://github.com/mevlanayalcin/switchboard-nine-twilio</text>
 </svg>

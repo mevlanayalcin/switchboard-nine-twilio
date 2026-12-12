@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import math
 import re
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Protocol
@@ -35,7 +37,7 @@ def _normalize_live_caller(raw_phone: str, call_sid: str) -> str:
     """Assign isolated call-scoped identities to anonymous, withheld, or non-E.164 callers."""
     cleaned = (raw_phone or "").strip()
     if cleaned.lower() in _ANON_VALUES or not validate_e164(cleaned):
-        suffix = re.sub(r"[^A-Za-z0-9]", "", call_sid)[-8:] or secrets.token_hex(4).upper()
+        suffix = hashlib.sha256(call_sid.encode()).hexdigest() if call_sid else secrets.token_hex(32)
         return f"ANON-{suffix}"
     return normalize_caller_id(cleaned)
 
@@ -58,6 +60,26 @@ def _safe_scalar_str(val: Any, max_len: int = 160) -> str:
     if isinstance(val, float) and math.isfinite(val):
         return str(val)[:max_len]
     return ""
+
+
+def _verified_prefix(spoken: str, reported: Any) -> str:
+    """Match the complete report, preserving only characters the server sent."""
+    if not isinstance(reported, str) or len(reported) > 4000:
+        return ""
+    words = reported.split()
+    if not words:
+        return ""
+    tokens = re.finditer(r"\S+", spoken)
+    for i, word in enumerate(words):
+        token = next(tokens, None)
+        if token is None:
+            return ""
+        end = token.start() + len(word)
+        if end > token.end() or (i < len(words) - 1 and end != token.end()):
+            return ""
+        if spoken[token.start():end].casefold() != word.casefold():
+            return ""
+    return spoken[:end]
 
 
 def _safe_int(val: Any, default: int = 0, lo: int = 0, hi: int = 600_000) -> int:
@@ -192,6 +214,46 @@ class StreamingLLM(Protocol):
     ): ...
 
 
+class _OutputFence(threading.Event):
+    """Cancel pending websocket and HUD sends when SQLite revokes the writer."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pending: set[asyncio.Task[None]] = set()
+        self.loop: asyncio.AbstractEventLoop | None = None
+
+    def set(self) -> None:
+        super().set()
+        # Ownership changes run in SQLite worker threads.
+        if self.loop is not None:
+            with contextlib.suppress(RuntimeError):  # loop already closed
+                self.loop.call_soon_threadsafe(self._cancel_pending)
+
+    def _cancel_pending(self) -> None:
+        for task in self.pending:
+            task.cancel()
+
+    async def deliver(self, send: Callable[..., Awaitable[None]], *args: Any) -> None:
+        if self.is_set():
+            return
+        self.loop = asyncio.get_running_loop()
+
+        async def guarded_send() -> None:
+            if not self.is_set():
+                await send(*args)
+
+        task = asyncio.create_task(guarded_send())
+        self.pending.add(task)
+        try:
+            await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if not self.is_set() or (current is not None and current.cancelling()):
+                raise
+        finally:
+            self.pending.discard(task)
+
+
 class SwitchboardCallSession:
     """Manages one ConversationRelay noir switchboard interrogation call."""
 
@@ -223,6 +285,10 @@ class SwitchboardCallSession:
         self.session_generation = 1
         self.history_version = 0
         self.session_stale = False
+        self.writer_epoch = 0
+        self._revoked = _OutputFence()
+        self.ended = False
+        self._closed = False
         self.active_line = 1
         self.history: list[dict[str, Any]] = []
         self.turn_task: asyncio.Task[None] | None = None
@@ -234,6 +300,8 @@ class SwitchboardCallSession:
         self._active_model_turn_idx: int | None = None
         self._last_model_turn_idx: int | None = None
         self._last_model_text: str = ""
+        self._speaker_line: int | None = None
+        self._speech_offset = 0
         self._non_history_utterance_active = False
         self._barge_in_applied_turn: int | None = None
 
@@ -241,7 +309,37 @@ class SwitchboardCallSession:
             db=db,
             on_switch_line=self.switch_line,
             on_state_change=lambda info: self._emit_hud("board_updated", info),
+            can_execute=self._can_play,
         )
+
+    def _owns_writer(self) -> bool:
+        if self._revoked.is_set():
+            self.session_stale = True
+        return not self.session_stale and not self._closed
+
+    def _can_play(self) -> bool:
+        return self.setup_done and not self.ended and self._owns_writer()
+
+    @staticmethod
+    def _exhausted(sess: dict[str, Any]) -> bool:
+        return sess["remaining_seconds"] <= 0 and sess["verdict"] is None
+
+    async def _end_call(self, reason: str = "battery-expired") -> None:
+        if self.ended or not self._owns_writer():
+            return
+        self.ended = True
+        message = (
+            "Backup batteries depleted. The Sector 9 switchboard has gone dark."
+            if reason == "battery-expired" else
+            "Switchboard battery exhausted for this call session. Hang up to call back or reset case."
+        )
+        await self._send_ws_safe({"type": "text", "token": message, "last": True})
+        await self._send_ws_safe({"type": "end", "handoffData": json.dumps({"reasonCode": reason})})
+        # A simulator can ignore the handoff. Close its transport as well so
+        # the receive loop cannot issue a second end on its next idle timeout.
+        if self.is_simulator and hasattr(self.ws, "close"):
+            with contextlib.suppress(RuntimeError, OSError):
+                await self.ws.close(code=1000)
 
     def _spawn_bg(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
@@ -256,10 +354,14 @@ class SwitchboardCallSession:
         return task
 
     async def _get_fresh_session(self) -> dict[str, Any] | None:
-        if self.session_stale:
+        if not self._owns_writer():
             return None
         sess = await asyncio.to_thread(self.db.get_session, self.caller_id)
-        if sess is None or int(sess["session_generation"]) != self.session_generation:
+        if (
+            sess is None or not self._owns_writer()
+            or sess["session_generation"] != self.session_generation
+            or sess["writer_epoch"] != self.writer_epoch
+        ):
             self.session_stale = True
             return None
         self.active_line = int(sess["active_line"])
@@ -296,16 +398,21 @@ class SwitchboardCallSession:
         )
 
     async def _send_ws(self, payload: dict[str, Any]) -> None:
-        await self.ws.send_json(payload)
+        if self._owns_writer() and not self.ended:
+            await self._revoked.deliver(self.ws.send_json, payload)
 
     async def _send_ws_safe(self, payload: dict[str, Any]) -> None:
         try:
-            await self.ws.send_json(payload)
+            if self._owns_writer():
+                await self._revoked.deliver(self.ws.send_json, payload)
         except Exception:
             pass
 
     async def _emit_hud(self, event_type: str, data: dict[str, Any]) -> None:
-        if self.session_stale:
+        await self._revoked.deliver(self._deliver_hud, event_type, data)
+
+    async def _deliver_hud(self, event_type: str, data: dict[str, Any]) -> None:
+        if not self._owns_writer():
             return
         schema = _HUD_EVENT_SCHEMAS.get(event_type)
         if schema is None:
@@ -323,9 +430,13 @@ class SwitchboardCallSession:
         for key, spec in schema.items():
             if key in data:
                 event_payload[key] = _coerce_hud_field(spec, data[key], tool_name=tool_name)
-        if event_type in ("agent_token", "caller_interim") and self.broadcast_ephemeral is not None:
-            await self.broadcast_ephemeral(self.caller_id, event_payload, self.session_generation)
-            return
+        if event_type in ("agent_token", "caller_interim"):
+            if self.broadcast_ephemeral is not None:
+                await self.broadcast_ephemeral(self.caller_id, event_payload, self.session_generation)
+                return
+            if self.broadcast_for_session is None:
+                await self.broadcast_hud(event_payload)
+                return
         if self.broadcast_for_session is not None:
             delivered = await self.broadcast_for_session(
                 event_payload,
@@ -337,14 +448,18 @@ class SwitchboardCallSession:
                 self.session_stale = True
             return
         sess = await asyncio.to_thread(self.db.get_session, self.caller_id)
-        if sess is None or int(sess["session_generation"]) != self.session_generation:
+        if (
+            sess is None or not self._owns_writer()
+            or sess["session_generation"] != self.session_generation
+            or sess["writer_epoch"] != self.writer_epoch
+        ):
             self.session_stale = True
             return
         event_payload["session"] = redact_session_for_hud(sess)
         await self.broadcast_hud(event_payload)
 
     async def handle_message(self, msg: dict[str, Any]) -> None:
-        if not isinstance(msg, dict):
+        if self.ended or not isinstance(msg, dict):
             return
         mtype = msg.get("type", "")
         if mtype == "setup":
@@ -354,6 +469,13 @@ class SwitchboardCallSession:
             return
         if not self.setup_done:
             await self._send_ws({"type": "text", "token": "Call setup required first.", "last": True})
+            return
+        if not self._can_play():
+            # A reset may warrant a generic reconnect notice, never a case payload.
+            if mtype in ("prompt", "dtmf"):
+                current = await asyncio.to_thread(self.db.get_session, self.caller_id)
+                if current is None or current["session_generation"] != self.session_generation:
+                    await self.ws.send_json({"type": "text", "token": "Case was reset. Reconnect to continue.", "last": True})
             return
         if mtype == "prompt":
             await self._on_prompt(msg)
@@ -370,6 +492,7 @@ class SwitchboardCallSession:
                 mtype,
                 safe_payload,
                 expected_generation=self.session_generation,
+                expected_writer_epoch=self.writer_epoch,
             )
             if not logged:
                 self.session_stale = True
@@ -416,14 +539,34 @@ class SwitchboardCallSession:
                 if handshake is None:
                     await self._send_ws_safe({"type": "text", "token": "Expired or replayed call setup token.", "last": True})
                     return
+                # A valid one-use token alone cannot authorize a different setup frame.
+                if (
+                    msg.get("to") != handshake["to_phone"]
+                    or msg.get("direction") != handshake["direction"]
+                    or not handshake["from_phone"]
+                    or msg.get("from") != handshake["from_phone"]
+                    or msg.get("callSid") != handshake["call_sid"]
+                    or not self.settings.twilio_account_sid
+                    or msg.get("accountSid") != self.settings.twilio_account_sid
+                    or handshake["account_sid"] != self.settings.twilio_account_sid
+                ):
+                    await self._send_ws_safe({"type": "text", "token": "Call route not authorized.", "last": True})
+                    return
                 candidate_sid = handshake["call_sid"]
-                direction = handshake["direction"] or direction
-                participant = await asyncio.to_thread(self.db.resolve_outbound_target, candidate_sid)
+                direction = handshake["direction"]
+                participant = None
+                if direction == "inbound":
+                    number = self.settings.twilio_phone_number
+                    if validate_e164(number) and handshake["to_phone"] == number:
+                        verified = handshake["stir_verstat"] == "TN-Validation-Passed-A"
+                        participant = _normalize_live_caller(handshake["from_phone"] if verified else "", candidate_sid)
+                elif direction == "outbound-api" and self.settings.enable_outbound_calls:
+                    target = await asyncio.to_thread(self.db.resolve_outbound_target, candidate_sid)
+                    if target and target == handshake["to_phone"] and handshake["from_phone"] == self.settings.twilio_phone_number:
+                        participant = target
                 if not participant:
-                    if "outbound" in direction and handshake["to_phone"]:
-                        participant = handshake["to_phone"]
-                    else:
-                        participant = _normalize_live_caller(handshake["from_phone"], candidate_sid)
+                    await self._send_ws_safe({"type": "text", "token": "Call route not authorized.", "last": True})
+                    return
                 cid = normalize_caller_id(participant)
             else:
                 candidate_sid = raw_sid or f"SB-{secrets.token_hex(8).upper()}"
@@ -442,6 +585,13 @@ class SwitchboardCallSession:
                 return
 
         gen = int(sess["session_generation"])
+        self.writer_epoch = sess["writer_epoch"]
+        await asyncio.to_thread(
+            self.db.watch_writer, sess["caller_id"], gen, self.writer_epoch, self._revoked
+        )
+        if not self._owns_writer():
+            return
+        self.tool_executor.writer_epoch = self.writer_epoch
         logged = await asyncio.to_thread(
             self.db.log_event,
             sess["caller_id"],
@@ -449,6 +599,7 @@ class SwitchboardCallSession:
             "setup",
             {"callSid": mask_call_sid(candidate_sid), "direction": direction, "simulator": self.is_simulator},
             expected_generation=gen,
+            expected_writer_epoch=self.writer_epoch,
         )
         if not logged:
             self.session_stale = True
@@ -464,8 +615,6 @@ class SwitchboardCallSession:
         self.history_version = int(sess.get("history_version", 0))
         self.session_stale = False
         self.history = list(sess["history"])
-        if hasattr(self.llm, "warmup"):
-            self._spawn_bg(self.llm.warmup())
 
         if self.is_simulator:
             await self._send_ws(
@@ -476,6 +625,11 @@ class SwitchboardCallSession:
                 }
             )
 
+        if self._exhausted(sess):
+            await self._end_call()
+            return
+        if hasattr(self.llm, "warmup") and self._can_play():
+            self._spawn_bg(self.llm.warmup())
         if self.active_line != 1:
             await self._apply_voice_config(self.active_line)
 
@@ -496,15 +650,20 @@ class SwitchboardCallSession:
             await self._send_text_utterance(recap)
 
     async def _apply_voice_config(self, target_line: int, play_click: bool = False) -> bool:
+        if not self._can_play():
+            return False
         char = CHARACTERS[target_line]
         updated = await asyncio.to_thread(
             self.db.set_active_line,
             self.caller_id,
             target_line,
             expected_generation=self.session_generation,
+            expected_writer_epoch=self.writer_epoch,
         )
         if updated is None:
             self.session_stale = True
+            return False
+        if not self._can_play():
             return False
         self.active_line = target_line
         if play_click:
@@ -542,10 +701,6 @@ class SwitchboardCallSession:
         return await self._apply_voice_config(target_line, play_click=True)
 
     async def _on_prompt(self, msg: dict[str, Any]) -> None:
-        sess = await self._get_fresh_session()
-        if sess is None:
-            await self._send_ws_safe({"type": "text", "token": "Case was reset on another channel. Reconnect to start a fresh session.", "last": True})
-            return
         text = _safe_scalar_str(msg.get("voicePrompt"), 1000).strip()
         is_last = bool(msg.get("last", True))
         turn_state = _safe_scalar_str(msg.get("turnState"), 32) or ("end" if is_last else "interim")
@@ -554,16 +709,20 @@ class SwitchboardCallSession:
             return
         if not text:
             return
-        if int(sess.get("remaining_seconds", 600)) <= 0 and sess.get("verdict") is None:
-            await self._cancel_active_turn()
-            await self._send_text_utterance("Backup batteries depleted. The Sector 9 switchboard has gone dark.")
-            await self._send_ws_safe({"type": "end", "handoffData": json.dumps({"reasonCode": "battery-expired"})})
+        await self._cancel_active_turn()
+        if not self._can_play():
+            return
+        sess = await self._get_fresh_session()
+        if sess is None:
+            return
+        if self._exhausted(sess):
+            await self._end_call()
             return
         if self.completed_turns >= 40:
-            await self._cancel_active_turn()
-            await self._send_text_utterance("Switchboard battery exhausted for this call session. Hang up to call back or reset case.")
-            await self._send_ws_safe({"type": "end", "handoffData": json.dumps({"reasonCode": "turn-limit"})})
+            await self._end_call("turn-limit")
             return
+        if sess["history_version"] > self.history_version:
+            self._adopt_committed_history(sess)
         self.completed_turns += 1
 
         prompt_logged = await asyncio.to_thread(
@@ -573,6 +732,7 @@ class SwitchboardCallSession:
             "prompt",
             {"voicePrompt": text[:500], "turnState": turn_state},
             expected_generation=self.session_generation,
+            expected_writer_epoch=self.writer_epoch,
         )
         if not prompt_logged:
             self.session_stale = True
@@ -580,7 +740,8 @@ class SwitchboardCallSession:
             return
         await self._emit_hud("caller_final", {"text": text, "turnState": turn_state})
 
-        await self._cancel_active_turn()
+        if not self._can_play():
+            return
         self.turn_seq += 1
         seq = self.turn_seq
         self.turn_task = asyncio.create_task(self._run_prompt_turn(text, seq))
@@ -609,40 +770,49 @@ class SwitchboardCallSession:
                     self._commit_task = None
 
     async def _persist_turn_commit(self, final_ttft: float | None, tick_seconds: int = 22) -> bool:
-        await asyncio.to_thread(
-            self.db.update_ttft,
-            self.caller_id,
-            final_ttft,
-            expected_generation=self.session_generation,
-        )
         saved_hist = await asyncio.to_thread(
             self.db.save_history,
             self.caller_id,
             self.history,
             tick_seconds=tick_seconds,
+            ttft_ms=final_ttft,
             expected_generation=self.session_generation,
+            expected_writer_epoch=self.writer_epoch,
             expected_history_version=self.history_version,
         )
         if saved_hist is None:
             return False
         self.history_version = int(saved_hist["history_version"])
+        if self._exhausted(saved_hist):
+            # This task is shielded. A simultaneous prompt or hangup must not
+            # cancel the terminal transition after the debit has committed.
+            await self._send_ws_safe({"type": "text", "token": "", "last": True})
+            await self._end_call()
         return True
 
+    def _adopt_committed_history(self, fresh: dict[str, Any]) -> None:
+        self.history = fresh["history"]
+        self.history_version = fresh["history_version"]
+        # Local indexes cannot identify an utterance in another committed list.
+        self._last_model_turn_idx = None
+        self._last_model_text = ""
+        self._speaker_line = None
+        self._barge_in_applied_turn = None
+
     async def _reconcile_history_version(self) -> bool:
-        """Recover same-call history_version when an in-flight shielded commit landed on SQLite."""
-        fresh = await asyncio.to_thread(self.db.get_session, self.caller_id)
-        if (
-            fresh is not None
-            and int(fresh["session_generation"]) == self.session_generation
-            and fresh.get("last_call_sid") == self.call_sid
-            and int(fresh["history_version"]) > self.history_version
-        ):
-            self.history_version = int(fresh["history_version"])
-            return True
-        return False
+        fresh = await self._get_fresh_session()
+        if fresh is None or fresh["history_version"] <= self.history_version:
+            return False
+        self._adopt_committed_history(fresh)
+        return True
 
     async def _run_prompt_turn(self, caller_text: str, seq: int) -> None:
+        if not self._can_play():
+            return
         self.current_spoken_chunks = []
+        self._speaker_line = None
+        self._speech_offset = 0
+        self._barge_in_applied_turn = None
         self._non_history_utterance_active = False
         char_before = self.active_line
         self.history.append(
@@ -662,6 +832,8 @@ class SwitchboardCallSession:
                         parts[0]["text"] = "[Interrupted before reply started]"
 
         async def _run_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            if seq != self.turn_seq or not self._can_play():
+                return {"ok": False, "stale_generation": True}
             res = await self.tool_executor.execute(
                 name,
                 args,
@@ -679,6 +851,7 @@ class SwitchboardCallSession:
                 "tool",
                 {"name": name, "args": args, "result": res},
                 expected_generation=self.session_generation,
+                expected_writer_epoch=self.writer_epoch,
             )
             if not tool_logged:
                 self.session_stale = True
@@ -700,18 +873,9 @@ class SwitchboardCallSession:
                 )
             ) as stream:
                 async for event in stream:
-                    if seq != self.turn_seq:
-                        return
-                    if await self._get_fresh_session() is None:
-                        await self._send_ws_safe(
-                            {"type": "text", "token": "Case was reset on another channel. Reconnect to start a fresh session.", "last": True}
-                        )
+                    if seq != self.turn_seq or not self._can_play():
                         return
                     if event.kind == "text" and event.text:
-                        self.current_spoken_chunks.append(event.text)
-                        spoken_so_far = "".join(self.current_spoken_chunks)
-                        self._last_model_text = spoken_so_far
-                        self.history[model_turn_idx]["parts"][0]["text"] = spoken_so_far
                         await self._send_ws(
                             {
                                 "type": "text",
@@ -721,6 +885,14 @@ class SwitchboardCallSession:
                                 "preemptible": False,
                             }
                         )
+                        if not self._can_play():
+                            return
+                        if self._speaker_line != self.active_line:
+                            self._speech_offset = len(self._last_model_text)
+                            self._speaker_line = self.active_line
+                        self.current_spoken_chunks.append(event.text)
+                        self._last_model_text += event.text
+                        self.history[model_turn_idx]["parts"][0]["text"] = self._last_model_text
                         if ttft_ms is None and event.ttft_ms is not None:
                             ttft_ms = event.ttft_ms
                         await self._emit_hud(
@@ -734,8 +906,6 @@ class SwitchboardCallSession:
                         full_spoken = "".join(self.current_spoken_chunks).strip()
                         if not full_spoken:
                             full_spoken = CHARACTERS[self.active_line].greeting
-                            self._last_model_text = full_spoken
-                            self.history[model_turn_idx]["parts"][0]["text"] = full_spoken
                             await self._send_ws(
                                 {
                                     "type": "text",
@@ -745,6 +915,10 @@ class SwitchboardCallSession:
                                     "preemptible": False,
                                 }
                             )
+                            self._non_history_utterance_active = True
+                            self.history[model_turn_idx]["parts"][0]["text"] = full_spoken
+                        if not self._can_play():
+                            return
                         final_ttft = _safe_optional_float(event.ttft_ms) or _safe_optional_float(ttft_ms)
                         self._commit_task = asyncio.create_task(self._persist_turn_commit(final_ttft, 22))
                         committed = await asyncio.shield(self._commit_task)
@@ -753,7 +927,8 @@ class SwitchboardCallSession:
                             self.session_stale = True
                             await self._send_ws_safe({"type": "text", "token": "Session conflict detected; reconnect to continue.", "last": True})
                             return
-                        await self._send_ws({"type": "text", "token": "", "last": True})
+                        if not self.ended:
+                            await self._send_ws({"type": "text", "token": "", "last": True})
                         await self._emit_hud(
                             "agent_done",
                             {
@@ -765,10 +940,12 @@ class SwitchboardCallSession:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if not self._can_play():
+                return
             logger.exception("Switchboard turn error: %s", exc)
             err = "Line noise cut that transmission. Repeat your question."
             self.history[model_turn_idx]["parts"][0]["text"] = err
-            self._last_model_text = err
+            self._non_history_utterance_active = True
             await self._send_ws_safe({"type": "text", "token": err, "last": False, "interruptible": True, "preemptible": False})
             await self._send_ws_safe({"type": "text", "token": "", "last": True})
         finally:
@@ -777,79 +954,77 @@ class SwitchboardCallSession:
 
     async def _on_interrupt(self, msg: dict[str, Any]) -> None:
         self.turn_seq += 1
-        was_active = self._active_model_turn_idx is not None
         await self._cancel_active_turn()
-        if await self._get_fresh_session() is None:
-            await self._send_ws_safe({"type": "text", "token": "Case was reset on another channel. Reconnect to start a fresh session.", "last": True})
+        if not self._can_play():
             return
-        utterance = _safe_scalar_str(msg.get("utteranceUntilInterrupt"), 240).strip()
+        sess = await self._get_fresh_session()
+        if sess is None:
+            return
+        if self._exhausted(sess):
+            await self._end_call()
+            return
+        if sess["history_version"] > self.history_version:
+            self._adopt_committed_history(sess)
         duration_ms = _safe_int(msg.get("durationUntilInterruptMs"), 0, 0, 600_000)
 
-        target_idx = self._last_model_turn_idx
-        stress_delta = 0
-        if (
-            not self._non_history_utterance_active
-            and target_idx is not None
-            and 0 <= target_idx < len(self.history)
-            and self.history[target_idx].get("role") == "model"
-        ):
-            norm_utt = " ".join(utterance.lower().split())
-            norm_full = " ".join(self._last_model_text.lower().split())
-            if was_active or (norm_utt and norm_full.startswith(norm_utt[: min(len(norm_utt), 40)])):
-                self.history[target_idx]["parts"] = [
-                    {"text": utterance if utterance else "[Caller interrupted sharply]"}
-                ]
-            if self._barge_in_applied_turn != target_idx:
-                stress_delta = 10
-                self._barge_in_applied_turn = target_idx
-        elif self._barge_in_applied_turn != -1 and target_idx is None:
-            stress_delta = 10
-            self._barge_in_applied_turn = -1
-
-        res = await asyncio.to_thread(
-            self.db.record_interrupt_atomically,
-            self.caller_id,
-            self.call_sid,
-            self.active_line,
-            stress_delta,
-            self.history,
-            utterance,
-            duration_ms,
-            expected_generation=self.session_generation,
-            expected_history_version=self.history_version,
-        )
-        if res is None and await self._reconcile_history_version():
+        for attempt in range(2):
+            target = self._last_model_turn_idx
+            speaker = self._speaker_line
+            prefix = ""
+            history = self.history.copy()
+            if (
+                not self._non_history_utterance_active
+                and speaker is not None and target is not None
+                and self._barge_in_applied_turn != target
+                and 0 <= target < len(history)
+                and history[target].get("role") == "model"
+            ):
+                prefix = _verified_prefix(
+                    self._last_model_text[self._speech_offset:], msg.get("utteranceUntilInterrupt")
+                )
+                if prefix:
+                    heard = self._last_model_text[:self._speech_offset] + prefix
+                    history[target] = {"role": "model", "parts": [{"text": heard}]}
             res = await asyncio.to_thread(
                 self.db.record_interrupt_atomically,
                 self.caller_id,
                 self.call_sid,
-                self.active_line,
-                stress_delta,
-                self.history,
-                utterance,
+                speaker if prefix else self.active_line,
+                10 if prefix else 0,
+                history,
+                prefix,
                 duration_ms,
                 expected_generation=self.session_generation,
+                expected_writer_epoch=self.writer_epoch,
                 expected_history_version=self.history_version,
             )
-        if res is None:
-            self.session_stale = True
-            await self._send_ws_safe({"type": "text", "token": "Session conflict detected; reconnect to continue.", "last": True})
-            return
-        self.history_version = int(res["session"]["history_version"])
-        await self._emit_hud(
-            "barge_in",
-            {
-                "utteranceUntilInterrupt": utterance,
-                "durationUntilInterruptMs": duration_ms,
-                "newStress": res["new_stress"],
-            },
-        )
+            if res is not None:
+                self.history = history
+                self.history_version = res["session"]["history_version"]
+                if prefix:
+                    self._barge_in_applied_turn = target
+                await self._emit_hud(
+                    "barge_in",
+                    {"utteranceUntilInterrupt": prefix, "durationUntilInterruptMs": duration_ms,
+                     "newStress": res["new_stress"]},
+                )
+                return
+            if attempt or not await self._reconcile_history_version():
+                self.session_stale = True
+                return
 
     async def _on_dtmf(self, msg: dict[str, Any]) -> None:
-        if await self._get_fresh_session() is None:
-            await self._send_ws_safe({"type": "text", "token": "Case was reset on another channel. Reconnect to start a fresh session.", "last": True})
-            return
         digit = _safe_scalar_str(msg.get("digit"), 8).strip()
+        if digit in ("1", "2", "3", "*", "0"):
+            await self._cancel_active_turn()
+        if not self._can_play():
+            return
+        sess = await self._get_fresh_session()
+        if sess is None:
+            return
+        if self._exhausted(sess):
+            await self._end_call()
+            return
         dtmf_logged = await asyncio.to_thread(
             self.db.log_event,
             self.caller_id,
@@ -857,6 +1032,7 @@ class SwitchboardCallSession:
             "dtmf",
             {"digit": digit},
             expected_generation=self.session_generation,
+            expected_writer_epoch=self.writer_epoch,
         )
         if not dtmf_logged:
             self.session_stale = True
@@ -865,7 +1041,6 @@ class SwitchboardCallSession:
         await self._emit_hud("dtmf", {"digit": digit})
 
         if digit in ("1", "2", "3"):
-            await self._cancel_active_turn()
             target = int(digit)
             switched = await self._apply_voice_config(target, play_click=True)
             if switched:
@@ -875,11 +1050,6 @@ class SwitchboardCallSession:
             return
 
         if digit == "*":
-            await self._cancel_active_turn()
-            sess = await self._load_state()
-            if sess is None:
-                await self._send_ws_safe({"type": "text", "token": "Case was reset on another channel. Reconnect to start a fresh session.", "last": True})
-                return
             clue_names = ", ".join(c["clue_id"] for c in sess["clues"]) or "none yet"
             contra_names = ", ".join(x["contradiction_id"] for x in sess["contradictions"]) or "none yet"
             summary = (
@@ -891,7 +1061,6 @@ class SwitchboardCallSession:
             return
 
         if digit == "0":
-            await self._cancel_active_turn()
             await self._send_ws(
                 {
                     "type": "play",
@@ -930,26 +1099,29 @@ class SwitchboardCallSession:
                 await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
             except Exception:
                 pass
-        if self.setup_done and not self.session_stale:
-            saved_hist = await asyncio.to_thread(
-                self.db.save_history,
-                self.caller_id,
-                self.history,
-                tick_seconds=0,
-                expected_generation=self.session_generation,
-                expected_history_version=self.history_version,
-            )
-            if saved_hist is None and await self._reconcile_history_version():
-                saved_hist = await asyncio.to_thread(
+        if not self.setup_done or self._closed:
+            return
+        try:
+            if not self._owns_writer():
+                return
+            if not self.ended:
+                saved = await asyncio.to_thread(
                     self.db.save_history,
                     self.caller_id,
                     self.history,
                     tick_seconds=0,
                     expected_generation=self.session_generation,
+                    expected_writer_epoch=self.writer_epoch,
                     expected_history_version=self.history_version,
                 )
-            if saved_hist is None:
-                self.session_stale = True
-                return
-            self.history_version = int(saved_hist["history_version"])
+                if saved is not None:
+                    self.history_version = saved["history_version"]
+                elif not await self._reconcile_history_version():
+                    self.session_stale = True
+                    return
             await self._emit_hud("call_disconnected", {})
+        finally:
+            self._closed = True
+            await asyncio.to_thread(
+                self.db.release_writer, self.caller_id, self.session_generation, self.writer_epoch
+            )

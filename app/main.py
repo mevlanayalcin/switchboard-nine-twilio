@@ -10,16 +10,18 @@ import re
 import subprocess
 import time
 from collections import OrderedDict, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import parse_qsl
 from xml.sax.saxutils import quoteattr
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.audio import ensure_audio_assets
 from app.config import Settings
@@ -33,6 +35,7 @@ from app.security import (
     hash_token,
     mint_ws_setup_token,
     validate_call_sid,
+    validate_e164,
     validate_outbound_phone,
     verify_sim_origin,
     verify_twilio_signature,
@@ -45,22 +48,43 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 _VALID_TWILIO_CA_SID_RE = re.compile(r"^CA[0-9a-fA-F]{32}$", re.ASCII)
 _MAX_WEBHOOK_BODY_BYTES = 16_384
 _PUBLIC_SCOPE = "__PUBLIC__"
+_HUD_ACCESS_REVOKED = 4403
+_HUD_THROTTLED = 4429
+
+
+async def _read_bounded_bytes(request: Request, max_bytes: int = _MAX_WEBHOOK_BODY_BYTES) -> bytes:
+    """Reject the first over-limit chunk without buffering it or draining the stream."""
+    lengths = request.headers.getlist("content-length")
+    if lengths:
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
+            raise HTTPException(status_code=400, detail="Invalid Content-Length")
+        size = lengths[0].lstrip("0") or "0"
+        if len(size) > len(str(max_bytes)) or int(size) > max_bytes:
+            raise HTTPException(status_code=413, detail="Payload too large")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(chunk) > max_bytes - len(body):
+            raise HTTPException(status_code=413, detail="Payload too large")
+        body.extend(chunk)
+    return bytes(body)
 
 
 async def _read_bounded_form(request: Request, max_bytes: int = _MAX_WEBHOOK_BODY_BYTES) -> dict[str, str]:
-    """Enforce strict request body size cap before Starlette form parsing."""
-    raw_len = request.headers.get("content-length")
-    if raw_len is not None:
-        try:
-            if int(raw_len) > max_bytes:
-                raise HTTPException(status_code=413, detail="Webhook payload too large")
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid Content-Length") from None
-    body = await request.body()
-    if len(body) > max_bytes:
-        raise HTTPException(status_code=413, detail="Webhook payload too large")
-    form = await request.form()
-    return {str(k): str(v) for k, v in form.items()}
+    raw = await _read_bounded_bytes(request, max_bytes)
+    if not raw:
+        return {}
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/x-www-form-urlencoded":
+        raise HTTPException(status_code=415, detail="Expected URL-encoded Twilio form")
+    try:
+        pairs = parse_qsl(raw.decode("utf-8"), keep_blank_values=True, errors="strict")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid form encoding") from None
+    params: dict[str, str] = {}
+    for name, value in pairs:
+        if name in params:
+            raise HTTPException(status_code=400, detail="Duplicate form field")
+        params[name] = value
+    return params
 
 
 def _public_spoiler_free_session(safe_sess: dict[str, Any]) -> dict[str, Any]:
@@ -78,7 +102,6 @@ def _public_spoiler_free_session(safe_sess: dict[str, Any]) -> dict[str, Any]:
         "turn_count": safe_sess.get("turn_count", 0),
         "barge_in_count": safe_sess.get("barge_in_count", 0),
         "last_ttft_ms": safe_sess.get("last_ttft_ms"),
-        "updated_at": safe_sess.get("updated_at", ""),
     }
 
 
@@ -135,6 +158,46 @@ class OutboundCallRequest(BaseModel):
     consent: bool = Field(default=False, description="Explicit recipient consent confirmation")
 
 
+def _read_case(db: MysteryDB, caller_id: str, token: str, *, operator: bool = False) -> dict[str, Any] | None:
+    # get_session reads the credential, generation and data in a single SQLite SELECT.
+    sess = db.get_session(caller_id)
+    if not sess or sess["caller_id"] != caller_id:
+        return None
+    return sess if operator or constant_time_equal(token, sess["reset_token"]) else None
+
+
+@dataclass(frozen=True)
+class _CaseKey:
+    caller_id: str
+    generation: int
+    token_digest: str
+
+    @classmethod
+    def from_row(cls, row: dict[str, Any]) -> _CaseKey:
+        return cls(row["caller_id"], int(row["session_generation"]), hash_token(row["reset_token"]))
+
+
+_HudItem = tuple[str, dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class _HudEvent:
+    seq: int
+    target: _CaseKey | None
+    full: _HudItem
+    public: _HudItem | None
+
+    def for_client(self, client: _HudClient) -> _HudItem | None:
+        # Replay and live delivery must apply exactly the same authorization.
+        if client.case_key is not None:
+            return self.full if self.target == client.case_key else None
+        if client.scope_caller_id == _PUBLIC_SCOPE:
+            return self.public
+        if client.scope_caller_id is None:  # trusted internal observer
+            return self.full
+        return None
+
+
 class _HudClient:
     def __init__(
         self,
@@ -147,13 +210,14 @@ class _HudClient:
         self.ws = ws
         self.client_ip = client_ip
         self.scope_caller_id = scope_caller_id
-        self.queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue(maxsize=max_queue_size)
+        self.case_key: _CaseKey | None = None
+        self.queue: asyncio.Queue[_HudItem | None] = asyncio.Queue(maxsize=max_queue_size)
         self.task: asyncio.Task[None] | None = None
 
 
-async def _safe_close_ws(ws: WebSocket) -> None:
+async def _safe_close_ws(ws: WebSocket, code: int = 1008) -> None:
     try:
-        await asyncio.wait_for(ws.close(code=1008), timeout=1.0)
+        await asyncio.wait_for(ws.close(code=code), timeout=1.0)
     except Exception:
         pass
 
@@ -169,7 +233,7 @@ class HubManager:
         max_session_entries: int = 1024,
     ) -> None:
         self._clients: dict[WebSocket, _HudClient] = {}
-        self._session_meta: OrderedDict[str, tuple[int, int]] = OrderedDict()
+        self._session_meta: OrderedDict[str, tuple[_CaseKey, int]] = OrderedDict()
         self._lock = asyncio.Lock()
         self._max_queue_size = max_queue_size
         self._send_timeout_sec = send_timeout_sec
@@ -179,9 +243,7 @@ class HubManager:
         self._pending_clients = 0
         self._pending_by_ip: dict[str, int] = {}
         self._seq = 0
-        self._history: deque[tuple[int, str | None, tuple[str, dict[str, Any]], tuple[str, dict[str, Any]] | None]] = deque(
-            maxlen=max(1, max_queue_size - 1)
-        )
+        self._history: deque[_HudEvent] = deque(maxlen=max(1, max_queue_size - 1))
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     @property
@@ -199,11 +261,17 @@ class HubManager:
 
         task.add_done_callback(_done)
 
-    def _record_session_meta_locked(self, caller_id: str, gen: int, hist_ver: int) -> None:
-        self._session_meta[caller_id] = (gen, hist_ver)
-        self._session_meta.move_to_end(caller_id)
+    def _record_session_meta_locked(self, key: _CaseKey, hist_ver: int) -> None:
+        self._session_meta[key.caller_id] = (key, hist_ver)
+        self._session_meta.move_to_end(key.caller_id)
         while len(self._session_meta) > self._max_session_entries:
             self._session_meta.popitem(last=False)
+        # Revalidate connected viewers against the same row used to build every
+        # durable update. Cancel their pumps (including queued sends) on rotation.
+        for client in list(self._clients.values()):
+            old = client.case_key
+            if old and old.caller_id == key.caller_id and old != key:
+                self._evict_locked(client, code=_HUD_ACCESS_REVOKED)
 
     def _count_ip_locked(self, client_ip: str) -> int:
         active = sum(1 for c in self._clients.values() if c.client_ip == client_ip)
@@ -227,12 +295,12 @@ class HubManager:
                 self._clients.pop(client.ws, None)
             await _safe_close_ws(client.ws)
 
-    def _evict_locked(self, client: _HudClient) -> None:
+    def _evict_locked(self, client: _HudClient, *, code: int = 1008) -> None:
         self._clients.pop(client.ws, None)
         if client.task is not None and not client.task.done():
             client.task.cancel()
         try:
-            self._spawn_bg(_safe_close_ws(client.ws))
+            self._spawn_bg(_safe_close_ws(client.ws, code))
         except RuntimeError:
             pass
 
@@ -240,22 +308,18 @@ class HubManager:
         self,
         payload: dict[str, Any],
         *,
-        target_caller_id: str | None = None,
+        target: _CaseKey | None = None,
         public_payload: dict[str, Any] | None = None,
     ) -> None:
         self._seq += 1
-        full_item = (json.dumps(payload), payload)
-        pub_item = (json.dumps(public_payload), public_payload) if public_payload is not None else None
-        self._history.append((self._seq, target_caller_id, full_item, pub_item))
+        event = _HudEvent(
+            self._seq, target, (json.dumps(payload), payload),
+            (json.dumps(public_payload), public_payload) if public_payload is not None else None,
+        )
+        self._history.append(event)
         for client in list(self._clients.values()):
-            scope = client.scope_caller_id
-            if scope == _PUBLIC_SCOPE:
-                if pub_item is None:
-                    continue
-                item = pub_item
-            elif scope is None or target_caller_id is None or scope == target_caller_id:
-                item = full_item
-            else:
+            item = event.for_client(client)
+            if item is None:
                 continue
             try:
                 client.queue.put_nowait(item)
@@ -295,6 +359,7 @@ class HubManager:
         ws: WebSocket,
         snapshot_builder: Callable[[], dict[str, Any]],
         *,
+        private_snapshot: Callable[[], Awaitable[tuple[_CaseKey, dict[str, Any]]]] | None = None,
         client_ip: str = "unknown",
         scope_caller_id: str | None = None,
     ) -> bool:
@@ -316,7 +381,12 @@ class HubManager:
             await _safe_close_ws(ws)
             return False
         try:
-            snap = await asyncio.to_thread(snapshot_builder)
+            key = None
+            if private_snapshot is not None:
+                # The auth frame and DB read share the pending admission limit.
+                key, snap = await private_snapshot()
+            else:
+                snap = await asyncio.to_thread(snapshot_builder)
             snap_item = (json.dumps(snap), snap)
             overflowed = False
             async with self._lock:
@@ -326,16 +396,20 @@ class HubManager:
                     client_ip=client_ip,
                     scope_caller_id=scope_caller_id,
                 )
+                client.case_key = key
+                if key is not None:
+                    current = self._session_meta.get(key.caller_id)
+                    if current and current[0].generation > key.generation:
+                        raise PermissionError("Case reset during connection")
+                    if not current or current[0].generation < key.generation:
+                        self._record_session_meta_locked(key, -1)
+                    elif current[0] != key:
+                        raise PermissionError("Case credential rotated")
                 try:
                     client.queue.put_nowait(snap_item)
-                    for ev_seq, target_cid, full_item, pub_item in self._history:
-                        if ev_seq <= snap_start_seq:
-                            continue
-                        if scope_caller_id == _PUBLIC_SCOPE:
-                            if pub_item is not None:
-                                client.queue.put_nowait(pub_item)
-                        elif scope_caller_id is None or target_cid is None or scope_caller_id == target_cid:
-                            client.queue.put_nowait(full_item)
+                    for event in self._history:
+                        if event.seq > snap_start_seq and (item := event.for_client(client)) is not None:
+                            client.queue.put_nowait(item)
                 except asyncio.QueueFull:
                     overflowed = True
                 if not overflowed:
@@ -352,6 +426,13 @@ class HubManager:
                 await _safe_close_ws(ws)
                 return False
             return True
+        except HTTPException as exc:
+            code = _HUD_THROTTLED if exc.status_code == 429 else _HUD_ACCESS_REVOKED
+            await _safe_close_ws(ws, code)
+            return False
+        except PermissionError:
+            await _safe_close_ws(ws, _HUD_ACCESS_REVOKED)
+            return False
         except Exception:
             await _safe_close_ws(ws)
             return False
@@ -397,7 +478,8 @@ class HubManager:
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
         async with self._lock:
-            self._enqueue_scoped_locked(payload, target_caller_id=None, public_payload=payload)
+            # Unscoped internal events have no public or case-authorized representation.
+            self._enqueue_scoped_locked(payload)
 
     async def broadcast_ephemeral_for_session(
         self,
@@ -406,12 +488,20 @@ class HubManager:
         expected_generation: int,
     ) -> None:
         async with self._lock:
-            prev_gen, _ = self._session_meta.get(caller_id, (0, -1))
-            if expected_generation < prev_gen:
+            # Deltas inherit only a verified generation. Never guess the key on
+            # a cache miss or let a future generation reuse the previous digest.
+            current = self._session_meta.get(caller_id)
+            if not current or current[0].generation != expected_generation:
+                # A new writer can become visible before its reset snapshot.
+                # Revoke obsolete viewers even if the first notification is a delta.
+                for client in list(self._clients.values()):
+                    key = client.case_key
+                    if key and key.caller_id == caller_id and key.generation < expected_generation:
+                        self._evict_locked(client, code=_HUD_ACCESS_REVOKED)
                 return
             enriched = dict(payload)
             enriched["sessionGeneration"] = expected_generation
-            self._enqueue_scoped_locked(enriched, target_caller_id=caller_id, public_payload=None)
+            self._enqueue_scoped_locked(enriched, target=current[0])
 
     async def broadcast_for_session(
         self,
@@ -422,18 +512,19 @@ class HubManager:
         expected_generation: int,
     ) -> bool:
         sess = await asyncio.to_thread(db.get_session, caller_id)
-        if sess is None or int(sess["session_generation"]) != expected_generation:
+        if sess is None or sess["caller_id"] != caller_id or int(sess["session_generation"]) != expected_generation:
             return False
+        key = _CaseKey.from_row(sess)
         clues, contras = _redacted_catalogs(sess)
         safe_sess = redact_session_for_hud(sess)
         hist_ver = int(sess.get("history_version", 0))
         async with self._lock:
-            prev_gen, prev_ver = self._session_meta.get(caller_id, (0, -1))
-            if expected_generation < prev_gen:
+            prev = self._session_meta.get(caller_id)
+            if prev and expected_generation < prev[0].generation:
                 return False
-            if expected_generation == prev_gen and hist_ver < prev_ver:
+            if prev and prev[0] == key and hist_ver < prev[1]:
                 return True
-            self._record_session_meta_locked(caller_id, expected_generation, hist_ver)
+            self._record_session_meta_locked(key, hist_ver)
             enriched = dict(payload)
             enriched["sessionGeneration"] = expected_generation
             enriched["session"] = safe_sess
@@ -442,10 +533,12 @@ class HubManager:
                 enriched["contradictionCatalog"] = contras
             pub_payload = None
             if payload.get("type") in ("call_setup", "voice_switched", "dtmf", "barge_in", "call_disconnected"):
-                pub_payload = dict(payload)
-                pub_payload["sessionGeneration"] = expected_generation
-                pub_payload["session"] = _public_spoiler_free_session(safe_sess)
-            self._enqueue_scoped_locked(enriched, target_caller_id=caller_id, public_payload=pub_payload)
+                # Never copy the wire event: even masked identifiers and interrupt prefixes are private.
+                pub_payload = {"type": payload["type"], "session": _public_spoiler_free_session(safe_sess)}
+                if payload["type"] == "voice_switched":
+                    line = safe_sess["active_line"]
+                    pub_payload.update(line=line, character=CHARACTERS[line].name, voice=CHARACTERS[line].voice)
+            self._enqueue_scoped_locked(enriched, target=key, public_payload=pub_payload)
             return True
 
     async def broadcast_reset_snapshot(
@@ -469,10 +562,11 @@ class HubManager:
         new_gen = int(sess["session_generation"])
         new_ver = int(sess.get("history_version", 0))
         async with self._lock:
-            prev_gen, _ = self._session_meta.get(caller_id, (0, -1))
-            if new_gen <= prev_gen:
+            prev = self._session_meta.get(caller_id)
+            if prev and new_gen <= prev[0].generation:
                 return sess
-            self._record_session_meta_locked(caller_id, new_gen, new_ver)
+            key = _CaseKey.from_row(sess)
+            self._record_session_meta_locked(key, new_ver)
             self._enqueue_scoped_locked(
                 {
                     "type": "snapshot",
@@ -481,7 +575,7 @@ class HubManager:
                     "clueCatalog": clues,
                     "contradictionCatalog": contras,
                 },
-                target_caller_id=caller_id,
+                target=key,
                 public_payload=None,
             )
             return sess
@@ -495,7 +589,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        cfg.validate_public_origin()
         ensure_audio_assets(STATIC_DIR / "audio")
+        if cfg.require_twilio_signature:
+            if not validate_e164(cfg.twilio_phone_number) or cfg.twilio_phone_number.strip() != cfg.twilio_phone_number:
+                raise ValueError("TWILIO_PHONE_NUMBER must be the project line in E.164 format for signed calls.")
+            if not cfg.twilio_auth_token.strip():
+                raise ValueError("TWILIO_AUTH_TOKEN is required for signed calls.")
+            if not re.fullmatch(r"AC[0-9a-fA-F]{32}", cfg.twilio_account_sid):
+                raise ValueError("TWILIO_ACCOUNT_SID is required for signed calls.")
         if cfg.require_twilio_signature and (cfg.enable_outbound_calls or bool(cfg.outbound_operator_token.strip())) and len(cfg.outbound_operator_token.strip()) < 24:
             raise ValueError("OUTBOUND_OPERATOR_TOKEN must be at least 24 characters when signature verification and outbound calling or operator auth are enabled.")
 
@@ -526,6 +628,9 @@ def create_app(
         app.state.limiter = limiter
         app.state.sim_limiter = sim_limiter
         app.state.op_auth_limiter = op_auth_limiter
+        app.state.case_ip_limiter = SlidingWindowRateLimiter(max_requests=40, window_seconds=300)
+        app.state.case_auth_limiter = SlidingWindowRateLimiter(max_requests=20, window_seconds=300)
+        app.state.call_slots = asyncio.BoundedSemaphore(16)
         app.state.sim_lock = asyncio.Lock()
         app.state.sim_active = {"total": 0, "by_ip": {}}
         try:
@@ -551,6 +656,8 @@ def create_app(
             "ws_url": cfg.ws_url,
             "vertex_configured": bool(getattr(llm, "configured", True)),
             "twilio_rest_configured": cfg.twilio_rest_configured,
+            "simulator_available": not (cfg.require_twilio_signature or cfg.enable_outbound_calls),
+            "outbound_available": bool(cfg.enable_outbound_calls and cfg.twilio_rest_configured and cfg.outbound_operator_token.strip()),
             "characters": len(CHARACTERS),
         }
 
@@ -567,33 +674,39 @@ def create_app(
         db: MysteryDB = request.app.state.db
         raw_sid = str(params.get("CallSid") or "").strip()
         from_phone = str(params.get("From") or "").strip()[:32]
-        to_phone = str(params.get("To") or "").strip()[:32]
+        to_phone = str(params.get("To") or "")[:32]
         direction = str(params.get("Direction") or "inbound").strip()[:32] or "inbound"
         stir_verstat = str(params.get("StirVerstat") or "").strip()[:64]
 
-        if cfg.require_twilio_signature:
-            call_key = raw_sid or f"ANON-{int(time.time() * 1000)}"
-            ok_inb, _ = await asyncio.to_thread(db.reserve_inbound_call, call_key, from_phone)
-            if not ok_inb:
-                return Response(
-                    content='<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Reject reason="busy" />\n</Response>\n',
-                    media_type="text/xml",
-                )
-
         ws_param_xml = ""
+        if cfg.require_twilio_signature and not validate_call_sid(raw_sid):
+            raise HTTPException(status_code=400, detail="Invalid CallSid")
+        if cfg.require_twilio_signature:
+            account_sid = params.get("AccountSid")
+            if not account_sid or account_sid != cfg.twilio_account_sid:
+                return Response('<Response><Reject reason="busy" /></Response>', media_type="text/xml")
+            if not from_phone or from_phone != params.get("From") or raw_sid != params.get("CallSid"):
+                return Response('<Response><Reject reason="busy" /></Response>', media_type="text/xml")
+            direction = str(params.get("Direction") or "")
+            if direction == "inbound":
+                permitted = validate_e164(cfg.twilio_phone_number) and to_phone == cfg.twilio_phone_number
+            elif direction == "outbound-api" and cfg.enable_outbound_calls:
+                target = await asyncio.to_thread(db.resolve_outbound_target, raw_sid)
+                permitted = bool(target and target == to_phone and from_phone == cfg.twilio_phone_number)
+            else:
+                permitted = False
+            if not permitted:
+                return Response('<Response><Reject reason="busy" /></Response>', media_type="text/xml")
         if cfg.twilio_auth_token and validate_call_sid(raw_sid):
-            exp_ts = int(time.time()) + 300
-            ws_token = mint_ws_setup_token(cfg.twilio_auth_token, raw_sid, exp_ts)
-            await asyncio.to_thread(
-                db.store_twiml_handshake,
-                raw_sid,
-                from_phone,
-                to_phone,
-                direction,
-                stir_verstat,
-                hash_token(ws_token),
-                exp_ts,
+            now = int(time.time())
+            grant = mint_ws_setup_token(cfg.twilio_auth_token, raw_sid, now + 300)
+            expires = await asyncio.to_thread(
+                db.admit_call, raw_sid, from_phone, to_phone, direction, stir_verstat, hash_token(grant), now,
+                account_sid=cfg.twilio_account_sid,
             )
+            if expires is None:
+                return Response('<Response><Reject reason="busy" /></Response>', media_type="text/xml")
+            ws_token = mint_ws_setup_token(cfg.twilio_auth_token, raw_sid, expires)
             ws_param_xml = f'\n      <Parameter name="wsToken" value={quoteattr(ws_token)} />'
 
         line1 = CHARACTERS[1]
@@ -620,6 +733,7 @@ def create_app(
             '      includeInPrompt="turn-state"\n'
             '      partialPrompts="true"\n'
             '      dtmfDetection="true"\n'
+            '      reportInputDuringAgentSpeech="any"\n'
             '      interruptible="any"\n'
             '      interruptSensitivity="high"\n'
             '      echoPromptFiltering="true"\n'
@@ -665,11 +779,14 @@ def create_app(
             broadcast_ephemeral=hub.broadcast_ephemeral_for_session,
         )
         frame_limiter = SlidingWindowRateLimiter(max_requests=30, window_seconds=2)
+        setup_deadline = time.monotonic() + 10.0
         idle_timeout = 180.0 if is_simulator else 300.0
         session_deadline = time.monotonic() + (600.0 if is_simulator else 900.0)
         try:
             while True:
                 remaining = session_deadline - time.monotonic()
+                if not session.setup_done:
+                    remaining = min(remaining, setup_deadline - time.monotonic())
                 if remaining <= 0:
                     try:
                         await websocket.send_json({"type": "end", "handoffData": '{"reasonCode":"session-timeout"}'})
@@ -719,11 +836,16 @@ def create_app(
         if not verify_websocket_twilio_signature(websocket, cfg):
             await websocket.close(code=1008)
             return
-        await _run_relay_socket(websocket, is_simulator=False)
+        slots = websocket.app.state.call_slots
+        if slots.locked():
+            await websocket.close(code=1013)
+            return
+        async with slots:
+            await _run_relay_socket(websocket, is_simulator=False)
 
     @app.websocket("/ws/sim")
     async def ws_sim(websocket: WebSocket) -> None:
-        if not verify_sim_origin(websocket, cfg):
+        if cfg.require_twilio_signature or cfg.enable_outbound_calls or not verify_sim_origin(websocket, cfg):
             await websocket.close(code=1008)
             return
         client_obj = getattr(websocket, "client", None)
@@ -758,58 +880,116 @@ def create_app(
                 else:
                     sim_active["by_ip"].pop(client_ip, None)
 
+    @contextmanager
+    def _auth_attempt(
+        client_ip: str, provided_op: str, caller: str = "", case_token: str = "",
+    ):
+        # Operator guesses share one budget across callers, HTTP and both HUD routes.
+        # Never let a second credential mask a failed operator guess.
+        if provided_op:
+            limiter = app.state.op_auth_limiter
+            key = client_ip
+        elif case_token:
+            # Reserve before allocating a caller-specific key. Rotating caller IDs
+            # must not let one peer consume the case table or the operator budget.
+            ip_limiter = app.state.case_ip_limiter
+            peer_stamp = ip_limiter.reserve(client_ip)
+            if peer_stamp is None:
+                raise HTTPException(status_code=429, detail="Too many failed authentication attempts.")
+            limiter = app.state.case_auth_limiter
+            key = f"{client_ip}|{caller}"
+        else:
+            raise HTTPException(status_code=403, detail="Authentication required.")
+        stamp = limiter.reserve(key)
+        if stamp is None:
+            raise HTTPException(status_code=429, detail="Too many failed authentication attempts.")
+        if provided_op:
+            if not constant_time_equal(provided_op, cfg.outbound_operator_token):
+                raise HTTPException(status_code=403, detail="Invalid operator token.")
+            limiter.refund(key, stamp)
+            yield True
+        else:
+            # The caller verifies the case token inside its read or atomic reset.
+            # Only normal completion refunds the reservation.
+            yield False
+            limiter.refund(key, stamp)
+            ip_limiter.refund(client_ip, peer_stamp)
+
     @app.websocket("/ws/hud")
     async def ws_hud(websocket: WebSocket) -> None:
+        await _serve_hud(websocket, private=False)
+
+    @app.websocket("/ws/hud/private")
+    async def ws_private_hud(websocket: WebSocket) -> None:
+        await _serve_hud(websocket, private=True)
+
+    async def _serve_hud(websocket: WebSocket, *, private: bool) -> None:
         hub: HubManager = websocket.app.state.hub
         db: MysteryDB = websocket.app.state.db
-        client_obj = getattr(websocket, "client", None)
-        hdrs_obj = getattr(websocket, "headers", {})
-        qp_obj = getattr(websocket, "query_params", {})
-        peer_host = client_obj.host if client_obj else None
-        client_ip = extract_client_ip(peer_host, hdrs_obj.get("x-forwarded-for"))
-        req_caller = (qp_obj.get("caller") or "").strip()
-        req_token = (qp_obj.get("token") or "").strip()
-        op_hdr = hdrs_obj.get("x-operator-token") or ""
+        client = getattr(websocket, "client", None)
+        headers = getattr(websocket, "headers", {})
+        query = getattr(websocket, "query_params", {})
+        client_ip = extract_client_ip(client.host if client else None, headers.get("x-forwarded-for"))
+        if "token" in query or "caseToken" in query:
+            await _safe_close_ws(websocket)
+            return
 
-        scope_caller_id: str | None = _PUBLIC_SCOPE
-        norm_req = normalize_caller_id(req_caller) if req_caller else ""
-        if constant_time_equal(op_hdr, cfg.outbound_operator_token):
-            scope_caller_id = norm_req or None
-        elif norm_req and req_token and await asyncio.to_thread(db.verify_reset_token, norm_req, req_token):
-            scope_caller_id = norm_req
-
-        def _build_snapshot() -> dict[str, Any]:
-            if scope_caller_id == _PUBLIC_SCOPE:
-                sessions = db.list_recent_sessions(limit=1)
-                base_sess = sessions[0] if sessions else {"session_generation": 1}
-                clues, contras = _redacted_catalogs({})
-                return {
-                    "type": "snapshot",
-                    "sessionGeneration": int(base_sess.get("session_generation", 1)),
-                    "session": _public_spoiler_free_session(redact_session_for_hud(base_sess)),
-                    "characters": {str(k): {"name": v.name, "role": v.role, "voice": v.voice} for k, v in CHARACTERS.items()},
-                    "clueCatalog": clues,
-                    "contradictionCatalog": contras,
-                }
-            target_sess = db.get_session(scope_caller_id) if scope_caller_id else None
-            if target_sess is None:
-                sessions = db.list_recent_sessions(limit=1)
-                target_sess = sessions[0] if sessions else db.get_or_create_session("CALLER-DEFAULT")
-            clues, contras = _redacted_catalogs(target_sess)
+        def _snapshot(row: dict[str, Any], *, public: bool) -> dict[str, Any]:
+            clues, contras = _redacted_catalogs({} if public else row)
+            session = redact_session_for_hud(row)
             return {
                 "type": "snapshot",
-                "sessionGeneration": int(target_sess["session_generation"]),
-                "session": redact_session_for_hud(target_sess),
+                "session": _public_spoiler_free_session(session) if public else session,
                 "characters": {str(k): {"name": v.name, "role": v.role, "voice": v.voice} for k, v in CHARACTERS.items()},
                 "clueCatalog": clues,
                 "contradictionCatalog": contras,
             }
 
+        def _public_snapshot() -> dict[str, Any]:
+            recent = db.list_recent_sessions(limit=1)
+            return _snapshot(recent[0] if recent else {}, public=True)
+
+        async def _private_snapshot() -> tuple[_CaseKey, dict[str, Any]]:
+            # Browser credentials arrive only after upgrade. Non-browser clients
+            # may supply a case or operator header with an explicit caller.
+            caller = query.get("caller", "")
+            token = headers.get("x-case-token", "")
+            provided_op = headers.get("x-operator-token", "")
+            if private and not token and not provided_op:
+                frame = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
+                if len(frame) > 1024:
+                    raise PermissionError
+                auth = json.loads(frame)
+                if not isinstance(auth, dict) or auth.get("type") != "auth":
+                    raise PermissionError
+                caller, token = auth.get("callerId"), auth.get("caseToken")
+            if not isinstance(caller, str) or not caller.strip() or len(caller) > 128:
+                raise PermissionError
+            if not isinstance(token, str) or len(token) > 128 or not (provided_op or token):
+                raise PermissionError
+            cid = normalize_caller_id(caller)
+            try:
+                with _auth_attempt(client_ip, provided_op, cid, token) as operator:
+                    row = await asyncio.to_thread(_read_case, db, cid, token, operator=operator)
+                    if row is None:
+                        raise PermissionError
+            except HTTPException as exc:
+                if exc.status_code == 429:
+                    raise
+                raise PermissionError from None
+            key = _CaseKey.from_row(row)
+            snap = _snapshot(row, public=False)
+            snap["sessionGeneration"] = key.generation
+            # A concurrent delete/reset may have completed while building the snapshot.
+            current = await asyncio.to_thread(db.get_session, cid)
+            if current is None or _CaseKey.from_row(current) != key:
+                raise PermissionError
+            return key, snap
+
+        scoped = private or bool(query.get("caller") or headers.get("x-case-token") or headers.get("x-operator-token"))
         if not await hub.connect_with_snapshot(
-            websocket,
-            _build_snapshot,
-            client_ip=client_ip,
-            scope_caller_id=scope_caller_id,
+            websocket, _public_snapshot, client_ip=client_ip, scope_caller_id=_PUBLIC_SCOPE,
+            private_snapshot=_private_snapshot if scoped else None,
         ):
             return
         try:
@@ -826,25 +1006,20 @@ def create_app(
             hub.disconnect(websocket)
 
     @app.get("/api/case/{caller_id}")
-    async def get_case(caller_id: str, request: Request) -> dict[str, Any]:
+    async def get_case(caller_id: str, request: Request, response: Response) -> dict[str, Any]:
         db: MysteryDB = request.app.state.db
         norm_id = normalize_caller_id(caller_id)
         peer_host = request.client.host if request.client else None
         client_ip = extract_client_ip(peer_host, request.headers.get("x-forwarded-for"))
         provided_case = request.headers.get("X-Case-Token") or ""
         provided_op = request.headers.get("X-Operator-Token") or ""
-        op_ok = constant_time_equal(provided_op, cfg.outbound_operator_token)
-        case_ok = bool(provided_case) and await asyncio.to_thread(db.verify_reset_token, norm_id, provided_case)
-        if not (op_ok or case_ok):
-            if not request.app.state.op_auth_limiter.allow(client_ip):
-                raise HTTPException(status_code=429, detail="Too many failed case authentication attempts.")
-            raise HTTPException(
-                status_code=403,
-                detail="Valid X-Case-Token or X-Operator-Token header required to read case state.",
-            )
-        sess = await asyncio.to_thread(db.get_session, norm_id)
-        if sess is None:
-            raise HTTPException(status_code=404, detail="Case not found")
+        with _auth_attempt(client_ip, provided_op, norm_id, provided_case) as op_ok:
+            sess = await asyncio.to_thread(_read_case, db, norm_id, provided_case, operator=op_ok)
+            if sess is None:
+                if op_ok:
+                    raise HTTPException(status_code=404, detail="Case not found")
+                raise HTTPException(status_code=403, detail="Invalid case token.")
+        response.headers["Cache-Control"] = "no-store"
         clues, contras = _redacted_catalogs(sess)
         return {
             "session": redact_session_for_hud(sess),
@@ -853,7 +1028,7 @@ def create_app(
         }
 
     @app.post("/api/case/{caller_id}/reset")
-    async def reset_case(caller_id: str, request: Request) -> dict[str, Any]:
+    async def reset_case(caller_id: str, request: Request, response: Response) -> dict[str, Any]:
         db: MysteryDB = request.app.state.db
         hub: HubManager = request.app.state.hub
         peer_host = request.client.host if request.client else None
@@ -861,34 +1036,37 @@ def create_app(
         norm_id = normalize_caller_id(caller_id)
         provided_token = request.headers.get("X-Case-Token") or ""
         provided_op = request.headers.get("X-Operator-Token") or ""
-        op_ok = constant_time_equal(provided_op, cfg.outbound_operator_token)
-        sess = await hub.broadcast_reset_snapshot(
-            db=db,
-            caller_id=norm_id,
-            provided_token=provided_token,
-            operator_authorized=op_ok,
-        )
-        if sess is None:
-            if not request.app.state.op_auth_limiter.allow(client_ip):
-                raise HTTPException(status_code=429, detail="Too many failed case reset attempts.")
-            raise HTTPException(
-                status_code=403,
-                detail="Valid X-Case-Token or X-Operator-Token header is required to reset this investigation case.",
+        with _auth_attempt(client_ip, provided_op, norm_id, provided_token) as op_ok:
+            sess = await hub.broadcast_reset_snapshot(
+                db=db,
+                caller_id=norm_id,
+                provided_token=provided_token,
+                operator_authorized=op_ok,
             )
+            if sess is None:
+                raise HTTPException(status_code=403, detail="Invalid case token.")
+        response.headers["Cache-Control"] = "no-store"
         safe_sess = redact_session_for_hud(sess)
         return {"ok": True, "session": safe_sess, "caseToken": sess["reset_token"]}
 
-    @app.post("/api/outbound-call")
-    async def api_outbound_call(body: OutboundCallRequest, request: Request) -> JSONResponse:
+    @app.post("/api/outbound-call", openapi_extra={
+        "requestBody": {"required": True, "content": {
+            "application/json": {"schema": OutboundCallRequest.model_json_schema()}
+        }}
+    })
+    async def api_outbound_call(request: Request) -> JSONResponse:
+        raw_body = await _read_bounded_bytes(request)
         if not cfg.enable_outbound_calls:
             raise HTTPException(status_code=403, detail="Outbound demonstration calling is disabled.")
         peer_host = request.client.host if request.client else None
         client_ip = extract_client_ip(peer_host, request.headers.get("x-forwarded-for"))
         provided_op_token = request.headers.get("X-Operator-Token") or ""
-        if not constant_time_equal(provided_op_token, cfg.outbound_operator_token):
-            if not request.app.state.op_auth_limiter.allow(client_ip):
-                raise HTTPException(status_code=429, detail="Too many failed operator authentication attempts.")
-            raise HTTPException(status_code=403, detail="Valid X-Operator-Token header required for outbound dialing.")
+        with _auth_attempt(client_ip, provided_op_token):
+            pass
+        try:
+            body = OutboundCallRequest.model_validate_json(raw_body)
+        except ValidationError:
+            raise HTTPException(status_code=422, detail="Invalid outbound call request") from None
         if not body.consent:
             raise HTTPException(
                 status_code=400,

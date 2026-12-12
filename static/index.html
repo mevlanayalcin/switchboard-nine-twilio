@@ -204,8 +204,8 @@
       <span class="badge clock" id="clockBadge">BATTERY: 10:00</span>
       <span class="badge mint" id="lineBadge">ACTIVE: LINE 1 · MARA</span>
       <span class="badge" id="ttftBadge">TTFT: -- ms</span>
-      <button id="resetCaseBtn">Reset Case</button>
-      <button class="amber" id="openOutboundBtn">Outbound PSTN Call</button>
+      <button id="resetCaseBtn" style="display:none">Reset Case</button>
+      <button class="amber" id="openOutboundBtn" hidden style="display:none">Operator call</button>
     </div>
   </header>
 
@@ -235,8 +235,8 @@
         <div class="card-hd">
           <span>Switchboard Wiretap &amp; Voice Config Log</span>
           <div class="row">
-            <button id="toggleWireBtn" style="padding:2px 7px;">Show Wire JSON</button>
-            <span id="callerIdView">CALLER: +15550198901</span>
+            <button id="toggleWireBtn" style="display:none;padding:2px 7px;">Show Wire JSON</button>
+            <span id="callerIdView">CALLER: NOT CONNECTED</span>
           </div>
         </div>
         <div class="card-bd">
@@ -245,14 +245,19 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" id="phoneGuide">
+        <div class="card-hd">Phone investigation</div>
+        <div class="card-bd">Call the project number. Press 1 for Mara, 2 for Hal, 3 for June or * for a recap. Ask when Relay 4 opened.</div>
+      </div>
+
+      <div class="card" id="simulatorPanel" style="display:none">
         <div class="card-hd">
           <span>Operator Handset Simulator (/ws/sim)</span>
           <span id="simState" style="color:var(--muted);">OFF HOOK</span>
         </div>
         <div class="card-bd" style="display:flex;flex-direction:column;gap:8px;">
           <div class="row">
-            <input type="text" id="callerPhoneInput" value="SIM-CASE-1989" style="max-width:155px;font-family:var(--mono);font-size:12px;" title="Simulator Session ID for callback persistence" />
+            <input type="text" id="callerPhoneInput" readonly value="SIM-CASE-1989" style="max-width:155px;font-family:var(--mono);font-size:12px;" title="Simulator Session ID for callback persistence" />
             <button class="amber" id="connectBtn">Pick Up Line</button>
             <button id="micBtn">Speak</button>
             <label style="font-family:var(--mono);font-size:11px;display:flex;align-items:center;gap:4px;">
@@ -271,15 +276,15 @@
             <button class="danger" data-dtmf="0">DTMF 0: Lockout</button>
           </div>
           <div class="row">
-            <button class="preset" data-text="Mara, tell me when Relay 4 tripped and whether brass cabinet key 4B is still on your desk hook.">Q: Mara / Key 4B</button>
-            <button class="preset" data-text="Hal, June's magnetic log says physical key 4B opened Bay B at 23:39. Explain your wet raincoat story.">Q: Hal / Bay B Lie</button>
-            <button class="preset" data-text="June, calm down and check the strip chart timestamp when Relay 4 opened versus lightning.">Q: June / Strip Chart</button>
+            <button class="preset" data-text="Mara, walk me through the first sign of trouble. What was out of place?">Q: Mara / First signs</button>
+            <button class="preset" data-text="Hal, where were you when the lights went out? Who can confirm that?">Q: Hal / Alibi</button>
+            <button class="preset" data-text="June, what do the records tell us about the order of events?">Q: June / Timeline</button>
           </div>
           <div class="row">
             <input type="text" id="promptInput" placeholder="Interrogate active line..." disabled />
             <button class="amber" id="sendBtn" disabled>Transmit</button>
           </div>
-          <div class="crt-reply" id="replyBox">Click "Pick Up Line" to connect a stateful Twilio ConversationRelay WebSocket session. Hang up and call back with the same Caller ID to resume clues.</div>
+          <div class="crt-reply" id="replyBox">Pick up the line and ask Mara what she noticed. Press 2 for Hal or 3 for June. Hang up and reconnect in this tab to resume. Browser simulation only.</div>
         </div>
       </div>
     </section>
@@ -355,7 +360,8 @@
       if (val && typeof val === "object") {
         const out = {};
         for (const [k, v] of Object.entries(val)) {
-          out[k] = /token|secret|auth|password/i.test(k) ? "[REDACTED]" : redactWirePayload(v);
+          const speech = k === "token" && val.type === "text" && typeof v === "string";
+          out[k] = !speech && /token|secret|auth|password/i.test(k) ? "[REDACTED]" : redactWirePayload(v);
         }
         return out;
       }
@@ -485,16 +491,48 @@
       document.getElementById("contrasBoard").innerHTML = contraHtml;
     }
 
+    let handsetLocked = false;
+    let recognition = null;
+    let resetPending = false;
+
+    function setHandset(online, label) {
+      const state = document.getElementById("simState");
+      state.textContent = label;
+      state.style.color = online ? "var(--mint)" : "var(--muted)";
+      document.getElementById("connectBtn").textContent = online ? "Hang Up" : "Pick Up Line";
+      for (const id of ["promptInput", "sendBtn", "bargeBtn"]) {
+        document.getElementById(id).disabled = !online;
+      }
+      document.querySelectorAll("[data-dtmf], .preset, #micBtn").forEach(b => b.disabled = handsetLocked);
+      document.getElementById("linesContainer").inert = handsetLocked;
+    }
+
+    function disconnectHandset(message) {
+      const socket = callWs;
+      callWs = null;
+      handsetLocked = true;
+      replyBuf = "";
+      if (recognition) {
+        recognition.onresult = null;
+        recognition.abort();
+        recognition = null;
+      }
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
+      document.getElementById("promptInput").value = "";
+      setHandset(false, "DISCONNECTED");
+      if (message) replyBox.textContent = message;
+    }
+
     function openCallLine(onReady) {
+      if (resetPending || callWs) return;
       const caller = document.getElementById("callerPhoneInput").value.trim() || "SIM-CASE-1989";
-      callWs = new WebSocket(`${wsProto}//${location.host}/ws/sim`);
-      callWs.onopen = () => {
-        document.getElementById("simState").textContent = "ON LINE";
-        document.getElementById("simState").style.color = "var(--mint)";
-        document.getElementById("connectBtn").textContent = "Hang Up";
-        document.getElementById("promptInput").disabled = false;
-        document.getElementById("sendBtn").disabled = false;
-        document.getElementById("bargeBtn").disabled = false;
+      const socket = callWs = new WebSocket(`${wsProto}//${location.host}/ws/sim`);
+      document.getElementById("simState").textContent = "CONNECTING";
+      socket.onopen = () => {
+        if (socket !== callWs) return;
+        handsetLocked = false;
+        setHandset(true, "ON LINE");
         const sid = "SB-" + Math.random().toString(16).slice(2, 8).toUpperCase();
         sendWsFrame({
           type: "setup",
@@ -509,36 +547,36 @@
         replyBox.textContent = "November 14, 1989. Sector 9 backup batteries hold ten minutes. Ask Mara on Line 1, or switch extensions with DTMF 1-3.";
         if (typeof onReady === "function") onReady();
       };
-      callWs.onclose = () => {
-        document.getElementById("simState").textContent = "OFF HOOK";
-        document.getElementById("simState").style.color = "var(--muted)";
-        document.getElementById("connectBtn").textContent = "Pick Up Line";
-        document.getElementById("promptInput").disabled = true;
-        document.getElementById("sendBtn").disabled = true;
-        document.getElementById("bargeBtn").disabled = true;
+      socket.onclose = () => {
+        if (socket === callWs) disconnectHandset("Line disconnected. Pick up to reconnect.");
       };
-      callWs.onmessage = (ev) => {
+      socket.onmessage = (ev) => {
+        if (socket !== callWs) return;
         const m = JSON.parse(ev.data);
         if (m.type === "session_ready") {
+          if (currentCaseToken && (m.callerId !== currentSimCallerId || m.caseToken !== currentCaseToken)) {
+            clearCaseView();
+          }
           currentCaseToken = m.caseToken || "";
           currentSimCallerId = m.callerId || currentSimCallerId;
           document.getElementById("callerPhoneInput").value = currentSimCallerId;
           logWire("RX <-", { type: "session_ready", callerId: m.callerId, caseToken: "[REDACTED]" });
           hudRetryMs = 1000;
-          if (hudWs) {
-            try { hudWs.onclose = null; hudWs.close(); } catch (_) {}
-          }
           connectHud();
           return;
         }
-        if (m.type !== "text" || m.last || !replyBuf) {
-          logWire("RX <-", m);
+        logWire("RX <-", m);
+        if (m.type === "end") {
+          disconnectHandset("Call ended. Review the evidence board or reset the case to play again.");
+          logFeed("config", "LINE DISCONNECTED", "The switchboard ended this call.");
+          return;
         }
         if (m.type === "text") {
-          if (!m.last) {
+          if (typeof m.token === "string" && m.token.length) {
             replyBuf += m.token;
             replyBox.textContent = replyBuf;
-          } else {
+          }
+          if (m.last) {
             speakText(replyBuf);
             replyBuf = "";
           }
@@ -554,13 +592,16 @@
     }
 
     function ensureLineConnected(callback) {
+      if (handsetLocked || resetPending) return;
       if (callWs && callWs.readyState === WebSocket.OPEN) {
         callback();
         return;
       }
       if (callWs && callWs.readyState === WebSocket.CONNECTING) {
-        const prev = callWs.onopen;
-        callWs.onopen = () => {
+        const socket = callWs;
+        const prev = socket.onopen;
+        socket.onopen = () => {
+          if (socket !== callWs) return;
           if (prev) prev();
           callback();
         };
@@ -578,23 +619,62 @@
     window.sendDtmf = sendDtmf;
 
     let hudRetryMs = 1000;
+    let hudRetryTimer = null;
+    function disconnectHud() {
+      clearTimeout(hudRetryTimer);
+      const previous = hudWs;
+      hudWs = null;
+      if (previous) previous.close();
+    }
+
+    function clearCaseView() {
+      clueCatalog = {};
+      contraCatalog = {};
+      feedEl.replaceChildren();
+      wireLines.length = 0;
+      wireEl.textContent = "// Case closed";
+      document.getElementById("ttftBadge").textContent = "TTFT: --";
+      renderSession({caller_id: "***", remaining_seconds: 600});
+    }
+
     function connectHud() {
-      const qs = (currentSimCallerId && currentCaseToken)
-        ? `?caller=${encodeURIComponent(currentSimCallerId)}&token=${encodeURIComponent(currentCaseToken)}`
-        : "";
-      hudWs = new WebSocket(`${wsProto}//${location.host}/ws/hud${qs}`);
-      hudWs.onopen = () => {
-        hudRetryMs = 1000;
-        document.getElementById("hudConn").textContent = "HUD LIVE";
+      disconnectHud();
+      const scoped = Boolean(currentSimCallerId && currentCaseToken);
+      const path = scoped ? "/ws/hud/private" : "/ws/hud";
+      const socket = hudWs = new WebSocket(`${wsProto}//${location.host}${path}`);
+      socket.onopen = () => {
+        if (socket !== hudWs) return;
+        if (scoped) socket.send(JSON.stringify({
+          type: "auth", callerId: currentSimCallerId, caseToken: currentCaseToken,
+        }));
       };
-      hudWs.onclose = () => {
+      socket.onclose = (ev) => {
+        if (socket !== hudWs) return;
+        hudWs = null;
+        if (scoped && ev.code === 4429) {
+          document.getElementById("hudConn").textContent = "PAUSED";
+          hudRetryTimer = setTimeout(connectHud, 300000 + Math.floor(Math.random() * 3000));
+          return;
+        }
+        if (scoped && ev.code === 4403) {
+          currentCaseToken = "";
+          currentSimCallerId = "SIM-CASE-1989";
+          document.getElementById("callerPhoneInput").value = currentSimCallerId;
+          disconnectHandset("Case access expired. Pick up the line to start a new case.");
+          clearCaseView();
+          connectHud();
+          return;
+        }
         document.getElementById("hudConn").textContent = "RETRYING";
         const jitter = Math.floor(Math.random() * 500);
-        setTimeout(connectHud, hudRetryMs + jitter);
+        hudRetryTimer = setTimeout(connectHud, hudRetryMs + jitter);
         hudRetryMs = Math.min(30000, hudRetryMs * 2);
       };
-      hudWs.onmessage = (ev) => {
+      socket.onmessage = (ev) => {
+        if (socket !== hudWs) return;
         const m = JSON.parse(ev.data);
+        hudRetryMs = 1000;
+        document.getElementById("hudConn").textContent = "HUD LIVE";
         if (m.clueCatalog) clueCatalog = m.clueCatalog;
         if (m.contradictionCatalog) contraCatalog = m.contradictionCatalog;
         if (m.session) renderSession(m.session);
@@ -611,7 +691,8 @@
           if (m.ttftMs) document.getElementById("ttftBadge").textContent = `TTFT: ${m.ttftMs} ms`;
           logFeed("agent", m.character || "SWITCHBOARD", m.fullText, m.ttftMs ? `${m.ttftMs}ms TTFT` : "");
         } else if (m.type === "barge_in") {
-          logFeed("barge", "BARGE-IN +10 STRESS", `Cut off after: "${m.utteranceUntilInterrupt}" (Stress: ${m.newStress}%)`);
+          const detail = scoped && m.utteranceUntilInterrupt ? `Cut off after: "${m.utteranceUntilInterrupt}" (Stress: ${m.newStress}%)` : "Speech interrupted.";
+          logFeed("barge", "BARGE-IN", detail);
         } else if (m.type === "tool_call") {
           logFeed("config", `EVIDENCE ENGINE: ${m.tool}`, JSON.stringify(m.result));
         }
@@ -629,8 +710,8 @@
     }
 
     document.getElementById("connectBtn").onclick = () => {
-      if (callWs && callWs.readyState === WebSocket.OPEN) {
-        callWs.close();
+      if (callWs) {
+        disconnectHandset("Line disconnected. Pick up to resume.");
         return;
       }
       openCallLine();
@@ -679,9 +760,14 @@
         return;
       }
       ensureLineConnected(() => {
-        const rec = new SR();
+        if (recognition) return;
+        const rec = recognition = new SR();
+        const socket = callWs;
         rec.lang = "en-US";
-        rec.onresult = (e) => sendTurn(e.results[0][0].transcript);
+        rec.onend = () => { if (recognition === rec) recognition = null; };
+        rec.onresult = (e) => {
+          if (socket === callWs) sendTurn(e.results[0][0].transcript);
+        };
         rec.start();
       });
     };
@@ -691,29 +777,51 @@
         logFeed("config", "RESET BLOCKED", "Pick Up Line first to initialize simulator session token.");
         return;
       }
-      const resetRes = await fetch(`/api/case/${encodeURIComponent(targetId)}/reset`, {
-        method: "POST",
-        headers: { "X-Case-Token": currentCaseToken },
-      });
-      if (resetRes.ok) {
+      if (resetPending) return;
+      resetPending = true;
+      document.getElementById("connectBtn").disabled = true;
+      document.getElementById("resetCaseBtn").disabled = true;
+      disconnectHud();
+      disconnectHandset("Line disconnected. Resetting case…");
+      try {
+        const resetRes = await fetch(`/api/case/${encodeURIComponent(targetId)}/reset`, {
+          method: "POST",
+          headers: { "X-Case-Token": currentCaseToken },
+        });
+        if (!resetRes.ok) throw new Error(`HTTP ${resetRes.status}`);
         const rd = await resetRes.json();
         currentCaseToken = rd.caseToken || "";
+        clearCaseView();
         if (rd.session) renderSession(rd.session);
+        replyBox.textContent = "Case reset. Pick Up Line to begin the new investigation.";
+      } catch (err) {
+        logFeed("config", "RESET FAILED", err.message);
+        replyBox.textContent = "Line disconnected. Check the case board before retrying.";
+      } finally {
+        resetPending = false;
+        document.getElementById("connectBtn").disabled = false;
+        document.getElementById("resetCaseBtn").disabled = false;
         hudRetryMs = 1000;
-        if (hudWs) {
-          try { hudWs.onclose = null; hudWs.close(); } catch (_) {}
-        }
         connectHud();
-        feedEl.innerHTML = "";
-        wireLines.length = 0;
-        wireEl.textContent = "// Case reset";
-      } else {
-        logFeed("config", "RESET FAILED", `HTTP ${resetRes.status}`);
       }
     };
 
     const dlg = document.getElementById("outboundDialog");
-    document.getElementById("openOutboundBtn").onclick = () => dlg.showModal();
+    const outboundBtn = document.getElementById("openOutboundBtn");
+    outboundBtn.onclick = () => dlg.showModal();
+    fetch("/health", { cache: "no-store" })
+      .then(response => response.ok ? response.json() : null)
+      .then(status => {
+        if (status?.simulator_available === true) {
+          document.getElementById("simulatorPanel").style.removeProperty("display");
+          document.getElementById("phoneGuide").style.display = "none";
+          for (const id of ["toggleWireBtn", "resetCaseBtn"]) document.getElementById(id).style.removeProperty("display");
+        }
+        if (status?.outbound_available === true) {
+          outboundBtn.hidden = false;
+          outboundBtn.style.removeProperty("display");
+        }
+      }).catch(() => {});
     document.getElementById("closeOutBtn").onclick = () => dlg.close();
     document.getElementById("sendOutBtn").onclick = async () => {
       const to = document.getElementById("outboundPhone").value.trim();

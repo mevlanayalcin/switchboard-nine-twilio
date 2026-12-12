@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,7 +12,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    public_base_url: str = "https://switchboard-voice.94-237-97-125.sslip.io"
+    public_base_url: str = ""
     port: int = 3121
     db_path: str = "./data/switchboard.db"
 
@@ -35,10 +37,30 @@ class Settings(BaseSettings):
     outbound_rate_limit_max: int = 5
     outbound_rate_limit_window_sec: int = 300
 
+    def validate_public_origin(self) -> None:
+        """Fail before startup when Twilio needs a pinned HTTPS origin."""
+        if not (self.require_twilio_signature or self.enable_outbound_calls):
+            return
+        error = "PUBLIC_BASE_URL must be an explicit HTTPS origin for Twilio signatures or outbound calls."
+        base = self.public_base_url
+        try:
+            origin = urlsplit(base)
+            port = origin.port
+        except ValueError:
+            raise ValueError(error) from None
+        if (
+            not base.startswith("https://") or not origin.hostname or port == 0
+            or origin.username is not None or origin.path not in ("", "/")
+            or any(c in base for c in "?#\\") or any(ord(c) <= 32 for c in base)
+        ):
+            raise ValueError(error)
+
     @property
     def ws_url(self) -> str:
         """Public WebSocket URL advertised in `<ConversationRelay>` TwiML."""
         base = self.public_base_url.rstrip("/")
+        if not base:
+            return ""
         if base.startswith("https://"):
             return "wss://" + base[len("https://") :] + "/ws/call"
         if base.startswith("http://"):

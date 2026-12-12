@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -94,11 +95,13 @@ class VertexStreamingClient:
         fallback_model: str = "gemini-3.1-flash-lite",
         first_part_timeout_sec: float = 4.5,
         total_attempt_budget_sec: float = 14.0,
+        round_completion_timeout_sec: float = 30.0,
     ) -> None:
         self.primary_model = primary_model
         self.fallback_model = fallback_model
         self.first_part_timeout_sec = first_part_timeout_sec
         self.total_attempt_budget_sec = total_attempt_budget_sec
+        self.round_completion_timeout_sec = max(0.05, float(round_completion_timeout_sec))
         self.http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(connect=5.0, read=10.0, write=10.0, pool=5.0),
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
@@ -188,23 +191,26 @@ class VertexStreamingClient:
             if inspect.isawaitable(resolved_prompt):
                 resolved_prompt = await resolved_prompt
 
-            async for part in self._stream_once(
-                system_prompt=resolved_prompt,
-                contents=working_contents,
-                tool_declarations=allow_tools,
-                preferred_target=preferred_target,
-            ):
-                if part.get("thought"):
-                    continue
-                model_parts.append(part)
-                if "text" in part and part["text"]:
-                    cleaned = sanitize_stream_chunk(str(part["text"]))
-                    if cleaned:
-                        if first_token_ms is None:
-                            first_token_ms = (time.perf_counter() - turn_start) * 1000.0
-                        yield StreamEvent(kind="text", text=cleaned, ttft_ms=first_token_ms)
-                if "functionCall" in part:
-                    function_calls.append(part["functionCall"])
+            async with contextlib.aclosing(
+                self._stream_once(
+                    system_prompt=resolved_prompt,
+                    contents=working_contents,
+                    tool_declarations=allow_tools,
+                    preferred_target=preferred_target,
+                )
+            ) as inner:
+                async for part in inner:
+                    if part.get("thought"):
+                        continue
+                    model_parts.append(part)
+                    if "text" in part and part["text"]:
+                        cleaned = sanitize_stream_chunk(str(part["text"]))
+                        if cleaned:
+                            if first_token_ms is None:
+                                first_token_ms = (time.perf_counter() - turn_start) * 1000.0
+                            yield StreamEvent(kind="text", text=cleaned, ttft_ms=first_token_ms)
+                    if "functionCall" in part:
+                        function_calls.append(part["functionCall"])
 
             if not function_calls or not allow_tools:
                 total_ms = (time.perf_counter() - turn_start) * 1000.0
@@ -311,7 +317,9 @@ class VertexStreamingClient:
                                         continue
                                     if not emitted_any_part:
                                         emitted_any_part = True
-                                        first_part_cm.reschedule(None)
+                                        first_part_cm.reschedule(
+                                            asyncio.get_running_loop().time() + self.round_completion_timeout_sec
+                                        )
                                     yield part
                         if not emitted_any_part:
                             last_err = RuntimeError(

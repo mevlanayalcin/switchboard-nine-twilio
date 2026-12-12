@@ -18,7 +18,7 @@ from app.main import create_app
 
 def _make_settings(tmp_path: Path, **overrides) -> Settings:
     defaults: dict = {
-        "public_base_url": "https://switchboard-voice.94-237-97-125.sslip.io",
+        "public_base_url": "https://switchboard.test",
         "db_path": str(tmp_path / "switchboard.db"),
         "vertex_adc_primary": str(tmp_path / "missing_adc.json"),
         "vertex_adc_fallback": "",
@@ -39,7 +39,7 @@ def test_health_twiml_and_wav_assets(tmp_path: Path) -> None:
     with TestClient(app) as client:
         h = client.get("/health")
         assert h.status_code == 200
-        assert h.json()["ws_url"] == "wss://switchboard-voice.94-237-97-125.sslip.io/ws/call"
+        assert h.json()["ws_url"] == "wss://switchboard.test/ws/call"
 
         tw = client.post("/twiml", data={"CallSid": "SB1", "From": "+15551231989"})
         assert tw.status_code == 200
@@ -48,6 +48,7 @@ def test_health_twiml_and_wav_assets(tmp_path: Path) -> None:
         assert cr is not None
         assert cr.attrib["voice"] == "21m00Tcm4TlvDq8ikWAM-v4_turbo"
         assert cr.attrib["dtmfDetection"] == "true"
+        assert cr.attrib["reportInputDuringAgentSpeech"] == "any"
 
         for wav_name in ("patch-click.wav", "line-ring.wav", "alarm-pulse.wav"):
             wav = client.get(f"/static/audio/{wav_name}")
@@ -75,15 +76,15 @@ def test_signature_ws_origin_and_outbound_guard(tmp_path: Path, caplog) -> None:
         outbound_dest_cooldown_sec=120,
     )
     app = create_app(cfg)
-    params = {"CallSid": "SB2", "From": "+14158909999"}
+    params = {"AccountSid": cfg.twilio_account_sid, "CallSid": "CA" + "2"*32, "From": "+14158909999", "Direction": "inbound", "To": "+14158900000"}
     validator = RequestValidator(token)
     sig = validator.compute_signature(
-        "https://switchboard-voice.94-237-97-125.sslip.io/twiml", params
+        "https://switchboard.test/twiml", params
     )
     spoof_sig = validator.compute_signature("https://evil.example/twiml", params)
     local_sig = validator.compute_signature("http://testserver/twiml", params)
     ws_sig = validator.compute_signature(
-        "wss://switchboard-voice.94-237-97-125.sslip.io/ws/call", {}
+        "wss://switchboard.test/ws/call", {}
     )
     headers = {"X-Operator-Token": op_token}
 
@@ -101,8 +102,8 @@ def test_signature_ws_origin_and_outbound_guard(tmp_path: Path, caplog) -> None:
         assert client.post("/twiml", data=params, headers={"X-Twilio-Signature": sig}).status_code == 200
 
         # /connect-action rejects unsigned requests and returns literal hangup-only TwiML when signed
-        ca_params = {"CallSid": "SB2", "HandoffData": '{"reasonCode":"supervisor-escalation","incidentId":"INC-1041"}'}
-        ca_sig = validator.compute_signature("https://switchboard-voice.94-237-97-125.sslip.io/connect-action", ca_params)
+        ca_params = {"CallSid": "CA" + "2"*32, "HandoffData": '{"reasonCode":"supervisor-escalation","incidentId":"INC-1041"}'}
+        ca_sig = validator.compute_signature("https://switchboard.test/connect-action", ca_params)
         assert client.post("/connect-action", data=ca_params).status_code == 403
         ca_ok = client.post("/connect-action", data=ca_params, headers={"X-Twilio-Signature": ca_sig})
         assert ca_ok.status_code == 200
@@ -119,14 +120,18 @@ def test_signature_ws_origin_and_outbound_guard(tmp_path: Path, caplog) -> None:
             {},
             {"Origin": "https://evil.example"},
             {"Origin": "http://127.0.0.1:3121"},
-            {"Origin": "http://switchboard-voice.94-237-97-125.sslip.io"},
+            {"Origin": "http://switchboard.test"},
         ):
             with pytest.raises(WebSocketDisconnect):
                 with client.websocket_connect("/ws/sim", headers=bad_hdrs):
                     pass
 
-        with client.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://switchboard-voice.94-237-97-125.sslip.io"}
+        assert client.get("/health").json()["simulator_available"] is False
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/ws/sim", headers={"Origin": "https://switchboard.test"}):
+                pytest.fail("Public Origin must not authorize a model session")
+        with TestClient(create_app(_make_settings(tmp_path / "local"), llm_override=object())) as local, local.websocket_connect(
+            "/ws/sim", headers={"Origin": "https://switchboard.test"}
         ) as ws_sim:
             ws_sim.send_json({"type": "setup", "callSid": "SB-SIM-OK", "from": "SIM-TEST"})
             ready = ws_sim.receive_json()
@@ -276,7 +281,7 @@ def test_constant_time_equal_surrogates_and_concurrent_outbound_limits(tmp_path:
     recon_app = create_app(_make_settings(tmp_path / "recon"))
     with TestClient(recon_app) as c_rec:
         with c_rec.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://switchboard-voice.94-237-97-125.sslip.io"}
+            "/ws/sim", headers={"Origin": "https://switchboard.test"}
         ) as ws1:
             ws1.send_json({"type": "setup", "callSid": "SB-1", "from": "SIM-REC"})
             r1 = ws1.receive_json()
@@ -291,7 +296,7 @@ def test_constant_time_equal_surrogates_and_concurrent_outbound_limits(tmp_path:
                     continue
                 break
         with c_rec.websocket_connect(
-            "/ws/sim", headers={"Origin": "https://switchboard-voice.94-237-97-125.sslip.io"}
+            "/ws/sim", headers={"Origin": "https://switchboard.test"}
         ) as ws2:
             ws2.send_json({"type": "setup", "callSid": "SB-2", "from": cid, "caseToken": tok})
             r2 = ws2.receive_json()
@@ -362,14 +367,15 @@ def test_gate12_live_catalog_private_hud_line_gating_and_battery_end(tmp_path: P
             assert pub_snap["clueCatalog"]["C1"]["title"] == "Locked Clue C1"
 
             with client.websocket_connect(
-                "/ws/sim", headers={"Origin": "https://switchboard-voice.94-237-97-125.sslip.io"}
+                "/ws/sim", headers={"Origin": "https://switchboard.test"}
             ) as ws_sim:
                 ws_sim.send_json({"type": "setup", "callSid": "SB-G12-1", "from": "SIM-NEW"})
                 ready = ws_sim.receive_json()
                 assert ready["type"] == "session_ready"
                 cid, ctok = ready["callerId"], ready["caseToken"]
 
-                with client.websocket_connect(f"/ws/hud?caller={cid}&token={ctok}") as priv_hud:
+                with client.websocket_connect("/ws/hud/private") as priv_hud:
+                    priv_hud.send_json({"type": "auth", "callerId": cid, "caseToken": ctok})
                     priv_snap = priv_hud.receive_json()
                     assert priv_snap["type"] == "snapshot" and priv_snap["clueCatalog"]["C1"]["title"] == "Locked Clue C1"
 
@@ -420,6 +426,7 @@ def test_gate12_live_catalog_private_hud_line_gating_and_battery_end(tmp_path: P
     import asyncio
     c1_wrong_line = asyncio.run(ex.execute("reveal_clue", {"clue_id": "C1"}, "+15550197777", active_line=1))
     assert c1_wrong_line["ok"] is False
+    db_gate.set_active_line("+15550197777", 2)
     x1_no_prereq = asyncio.run(ex.execute("log_contradiction", {"contradiction_id": "X1", "summary": "missing prereq"}, "+15550197777", active_line=2))
     assert x1_no_prereq["ok"] is False
     db_gate.adjust_stress("+15550197777", 2, 30)  # raises Hal Okafor from 25 to 55
@@ -446,23 +453,23 @@ async def test_gate12_wstoken_replay_commit_reconcile_and_f3_stress_cap(tmp_path
     app = create_app(cfg)
     with TestClient(app) as client:
         ca_sb = "CA" + "5" * 32
-        p_sb = {"CallSid": ca_sb, "From": "+14158902222", "To": "+14158900000"}
-        sig_twiml = validator.compute_signature("https://switchboard-voice.94-237-97-125.sslip.io/twiml", p_sb)
+        p_sb = {"AccountSid": cfg.twilio_account_sid, "CallSid": ca_sb, "Direction": "inbound", "From": "+14158902222", "To": "+14158900000"}
+        sig_twiml = validator.compute_signature("https://switchboard.test/twiml", p_sb)
         twiml_resp = client.post("/twiml", data=p_sb, headers={"X-Twilio-Signature": sig_twiml})
         assert twiml_resp.status_code == 200
         root = ET.fromstring(twiml_resp.text)
         ws_tok = next(p.attrib["value"] for p in root.findall(".//Parameter") if p.attrib.get("name") == "wsToken")
 
-        ws_sig = validator.compute_signature("https://switchboard-voice.94-237-97-125.sslip.io/ws/call", {})
+        ws_sig = validator.compute_signature("https://switchboard.test/ws/call", {})
         with client.websocket_connect("/ws/call", headers={"X-Twilio-Signature": ws_sig}) as ws1:
-            ws1.send_json({"type": "setup", "callSid": ca_sb, "from": "+14158902222", "customParameters": {"wsToken": ws_tok}})
+            ws1.send_json({"type": "setup", "callSid": ca_sb, "from": "+14158902222", "to": cfg.twilio_phone_number, "direction": "inbound", "accountSid":cfg.twilio_account_sid, "customParameters": {"wsToken": ws_tok}})
             ws1.send_json({"type": "dtmf", "digit": "2"})
             assert ws1.receive_json()["type"] == "play"
             assert ws1.receive_json()["type"] == "config"
             _recv_until_last_local(ws1)
 
         with client.websocket_connect("/ws/call", headers={"X-Twilio-Signature": ws_sig}) as ws_rep:
-            ws_rep.send_json({"type": "setup", "callSid": ca_sb, "from": "+14158902222", "customParameters": {"wsToken": ws_tok}})
+            ws_rep.send_json({"type": "setup", "callSid": ca_sb, "from": "+14158902222", "to": cfg.twilio_phone_number, "direction": "inbound", "accountSid":cfg.twilio_account_sid, "customParameters": {"wsToken": ws_tok}})
             rej = ws_rep.receive_json()
             assert rej["token"] == "Expired or replayed call setup token."
 
@@ -512,3 +519,61 @@ async def test_gate12_wstoken_replay_commit_reconcile_and_f3_stress_cap(tmp_path
     await sess.handle_message({"type": "interrupt", "utteranceUntilInterrupt": "Recovered", "durationUntilInterruptMs": 90})
     assert sess.session_stale is False
 
+
+
+@pytest.mark.parametrize("number", ["", " ", "123", "+14155550101 ", "not-a-phone"])
+def test_signed_startup_requires_an_exact_project_line(tmp_path, number):
+    cfg = _make_settings(tmp_path, require_twilio_signature=True, twilio_phone_number=number,
+                         twilio_auth_token="test-auth-token")
+    with pytest.raises(ValueError, match="TWILIO_PHONE_NUMBER"), TestClient(create_app(cfg, llm_override=object())):
+        pass
+
+
+def test_signed_startup_needs_signing_secret(tmp_path):
+    cfg = _make_settings(tmp_path, require_twilio_signature=True, twilio_phone_number="+14155550102",
+                         twilio_auth_token="")
+    with pytest.raises(ValueError, match="TWILIO_AUTH_TOKEN"), TestClient(create_app(cfg, llm_override=object())):
+        pass
+
+
+@pytest.mark.parametrize("account", ["", " ", "AC123", "AC"+"g"*32, "ZZ"+"1"*32])
+def test_signed_startup_requires_project_account(tmp_path, account):
+    cfg = _make_settings(tmp_path, require_twilio_signature=True, twilio_phone_number="+14155550102",
+                         twilio_account_sid=account, twilio_auth_token="test-auth-token")
+    with pytest.raises(ValueError, match="TWILIO_ACCOUNT_SID"), TestClient(create_app(cfg, llm_override=object())):
+        pass
+
+
+def test_signed_account_check_precedes_admission_and_persists_on_grant(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    account, other, line = "AC"+"1"*32, "AC"+"2"*32, "+14155550102"
+    cfg = _make_settings(tmp_path, require_twilio_signature=True, twilio_phone_number=line,
+                         twilio_account_sid=account, twilio_auth_token="test-auth-token")
+    origin = cfg.public_base_url
+    signer = RequestValidator(cfg.twilio_auth_token)
+    sid = "CA"+"3"*32
+    params = {"CallSid":sid, "To":line, "From":"+14155550101", "Direction":"inbound"}
+    def issue(extra):
+        data = {**params, **extra}
+        sig = signer.compute_signature(origin+"/twiml", data)
+        return client.post("/twiml", data=data, headers={"X-Twilio-Signature":sig})
+
+    with TestClient(create_app(cfg, llm_override=object())) as client, closing(sqlite3.connect(cfg.db_path)) as conn:
+        for invalid in ({}, {"AccountSid":other}, {"AccountSid":""}, {"AccountSid":account,"From":""}):
+            assert "<Reject" in issue(invalid).text
+        for table in ("admitted_call_digests", "inbound_calls", "twiml_handshakes"):
+            assert not conn.execute(f"SELECT 1 FROM {table}").fetchone()
+        result = issue({"AccountSid":account})
+        assert "<ConversationRelay" in result.text
+        assert conn.execute("SELECT account_sid FROM twiml_handshakes").fetchone() == (account,)
+        from xml.etree import ElementTree
+        grant = ElementTree.fromstring(result.text).find(".//Parameter[@name='wsToken']").attrib["value"]
+        # A grant from another account must fail even with a matching setup header.
+        with conn:
+            conn.execute("UPDATE twiml_handshakes SET account_sid=?", (other,))
+        signature = signer.compute_signature(origin+"/ws/call", {})
+        with client.websocket_connect("/ws/call", headers={"X-Twilio-Signature":signature}) as ws:
+            ws.send_json({"type":"setup", "accountSid":account, "callSid":sid, "direction":"inbound",
+                          "from":params["From"], "to":line, "customParameters":{"wsToken":grant}})
+            assert ws.receive_json()["token"] == "Call route not authorized."

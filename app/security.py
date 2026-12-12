@@ -124,9 +124,13 @@ class SlidingWindowRateLimiter:
 
     def allow(self, key: str) -> bool:
         """Return True and record a hit when under the rate limit; False otherwise."""
-        now = time.monotonic()
-        cutoff = now - self.window_seconds
+        return self.reserve(key) is not None
+
+    def reserve(self, key: str) -> float | None:
+        """Atomically count an attempt before verification, including concurrent checks."""
         with self._lock:
+            now = time.monotonic()
+            cutoff = now - self.window_seconds
             bucket = self._hits.get(key)
             if bucket is not None:
                 while bucket and bucket[0] < cutoff:
@@ -137,17 +141,23 @@ class SlidingWindowRateLimiter:
             if bucket is None:
                 if len(self._hits) >= self.max_keys:
                     self._prune_locked(cutoff)
-                    while len(self._hits) >= self.max_keys:
-                        oldest_key = next(iter(self._hits), None)
-                        if oldest_key is None:
-                            break
-                        self._hits.pop(oldest_key, None)
+                    if len(self._hits) >= self.max_keys:
+                        return None
                 bucket = deque()
                 self._hits[key] = bucket
             if len(bucket) >= self.max_requests:
-                return False
+                return None
             bucket.append(now)
-            return True
+            return now
+
+    def refund(self, key: str, stamp: float) -> None:
+        """Release only this successful attempt, preserving earlier failures."""
+        with self._lock:
+            bucket = self._hits.get(key)
+            if bucket and stamp in bucket:
+                bucket.remove(stamp)
+                if not bucket:
+                    del self._hits[key]
 
 
 def verify_twilio_signature(request: Request, form_params: dict[str, str], settings: Settings) -> bool:

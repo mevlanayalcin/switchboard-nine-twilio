@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
@@ -11,14 +12,20 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from weakref import WeakValueDictionary
 
-from app.security import constant_time_equal
-from app.story import CHARACTERS
+from app.security import constant_time_equal, validate_call_sid
+from app.story import CHARACTERS, CONTRADICTION_PREREQ_CLUES, LINE_CLUES, LINE_CONTRADICTIONS
+
+# SQLite fences writes across processes. One in-process invalidation flag per live
+# handset also fences streaming output without a database read for every token.
+_writer_flags: WeakValueDictionary[tuple[str, str], threading.Event] = WeakValueDictionary()
+_writer_lock = threading.Lock()
 
 _SESSION_COLS = (
     "caller_id, active_line, remaining_seconds, clues_json, contradictions_json, "
     "stress_json, history_json, verdict_json, turn_count, barge_in_count, "
-    "last_ttft_ms, last_call_sid, reset_token, session_generation, history_version, updated_at"
+    "last_ttft_ms, last_call_sid, reset_token, session_generation, history_version, writer_epoch, updated_at"
 )
 
 
@@ -40,6 +47,7 @@ class MysteryDB:
 
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
+        self._path_key = str(Path(db_path).resolve())
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._init_schema()
@@ -71,6 +79,7 @@ class MysteryDB:
                     reset_token TEXT NOT NULL DEFAULT '',
                     session_generation INTEGER NOT NULL DEFAULT 1,
                     history_version INTEGER NOT NULL DEFAULT 0,
+                    writer_epoch INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL
                 );
 
@@ -91,7 +100,11 @@ class MysteryDB:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS admitted_call_digests (
+                    digest BLOB PRIMARY KEY
+                ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS twiml_handshakes (
+                    account_sid TEXT NOT NULL DEFAULT '',
                     call_sid TEXT PRIMARY KEY,
                     from_phone TEXT NOT NULL,
                     to_phone TEXT NOT NULL,
@@ -114,7 +127,22 @@ class MysteryDB:
                 CREATE INDEX IF NOT EXISTS idx_session_events_id ON session_events(id DESC);
                 """
             )
+            # Preserve replay protection when transient phone data is pruned.
+            # Migrate grants and admissions still present on older installations.
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if "account_sid" not in {r[1] for r in conn.execute("PRAGMA table_info(twiml_handshakes)")}:
+                    conn.execute("ALTER TABLE twiml_handshakes ADD COLUMN account_sid TEXT NOT NULL DEFAULT ''")
+                for old in conn.execute(
+                    "SELECT call_sid FROM twiml_handshakes UNION SELECT call_id FROM inbound_calls "
+                    "UNION SELECT last_call_sid FROM caller_sessions UNION SELECT call_sid FROM session_events"
+                ):
+                    if not validate_call_sid(old[0]):
+                        continue
+                    conn.execute("INSERT OR IGNORE INTO admitted_call_digests VALUES (?)",
+                                 (hashlib.sha256(old[0].strip().encode("utf-8")).digest(),))
             for alter_sql in (
+                "ALTER TABLE caller_sessions ADD COLUMN writer_epoch INTEGER NOT NULL DEFAULT 1",
                 "ALTER TABLE caller_sessions ADD COLUMN reset_token TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE caller_sessions ADD COLUMN session_generation INTEGER NOT NULL DEFAULT 1",
                 "ALTER TABLE caller_sessions ADD COLUMN history_version INTEGER NOT NULL DEFAULT 0",
@@ -123,6 +151,63 @@ class MysteryDB:
                     conn.execute(alter_sql)
                 except sqlite3.OperationalError:
                     pass
+
+    def _invalidate_writer(self, cid: str) -> None:
+        # Called under BEGIN IMMEDIATE, before a takeover becomes visible.
+        with _writer_lock:
+            flag = _writer_flags.pop((self._path_key, cid), None)
+            if flag is not None:
+                flag.set()
+
+    def watch_writer(self, cid: str, generation: int, epoch: int, flag: threading.Event) -> None:
+        """Register only if the setup transaction still owns this case."""
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT 1 FROM caller_sessions WHERE caller_id=? AND session_generation=? AND writer_epoch=?",
+                (cid, generation, epoch),
+            ).fetchone()
+            if row is None:
+                flag.set()
+            else:
+                with _writer_lock:
+                    _writer_flags[self._path_key, cid] = flag
+            conn.commit()
+
+    def release_writer(self, cid: str, generation: int, epoch: int) -> None:
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            changed = conn.execute(
+                "UPDATE caller_sessions SET writer_epoch=writer_epoch+1 "
+                "WHERE caller_id=? AND session_generation=? AND writer_epoch=?",
+                (cid, generation, epoch),
+            )
+            if changed.rowcount:
+                self._invalidate_writer(cid)
+            conn.commit()
+
+    def _writable_row(
+        self, conn: sqlite3.Connection, cid: str, generation: int | None, epoch: int | None,
+    ) -> sqlite3.Row | None:
+        """Read and authorize under the same BEGIN IMMEDIATE as the mutation.
+
+        Handsets always provide both guards. Unscoped repository calls remain
+        available for trusted maintenance and for seeding historical cases.
+        """
+        if generation is None and epoch is None:
+            row = self._get_or_create_in_tx(conn, cid)
+        else:
+            row = conn.execute(
+                f"SELECT {_SESSION_COLS} FROM caller_sessions WHERE caller_id = ?", (cid,)
+            ).fetchone()
+        if (
+            row is None
+            or (generation is not None and row["session_generation"] != generation)
+            or (epoch is not None and row["writer_epoch"] != epoch)
+            or (row["remaining_seconds"] <= 0 and row["verdict_json"] is None)
+        ):
+            return None
+        return row
 
     def _default_stress_json(self) -> str:
         return json.dumps({str(k): v.default_stress for k, v in CHARACTERS.items()})
@@ -183,18 +268,22 @@ class MysteryDB:
                     row = conn.execute(
                         f"SELECT {_SESSION_COLS} FROM caller_sessions WHERE caller_id = ?", (cid,)
                     ).fetchone()
-                    conn.execute(
+                    evicted = conn.execute(
                         """
                         DELETE FROM caller_sessions
                         WHERE caller_id LIKE 'SIM-%'
                           AND caller_id NOT IN (
                               SELECT caller_id FROM caller_sessions
-                              WHERE caller_id LIKE 'SIM-%'
+                              WHERE caller_id LIKE 'SIM-%' AND caller_id != ?
                               ORDER BY updated_at DESC, caller_id DESC
-                              LIMIT 300
-                          )
-                        """
-                    )
+                              LIMIT 299
+                          ) AND caller_id != ?
+                        RETURNING caller_id
+                        """,
+                        (cid, cid),
+                    ).fetchall()
+                    for removed in evicted:
+                        self._invalidate_writer(removed["caller_id"])
                     result = self._decode(row)
                     conn.commit()
                     return result
@@ -215,8 +304,9 @@ class MysteryDB:
                 row = self._get_or_create_in_tx(conn, cid, call_sid)
                 updates: list[str] = []
                 params: list[Any] = []
-                if call_sid and row["last_call_sid"] != call_sid:
-                    updates.append("last_call_sid = ?")
+                if call_sid:
+                    self._invalidate_writer(cid)
+                    updates.append("last_call_sid = ?, writer_epoch = writer_epoch + 1")
                     params.append(call_sid)
                 if not row["reset_token"]:
                     updates.append("reset_token = ?")
@@ -255,6 +345,7 @@ class MysteryDB:
             "last_call_sid": row["last_call_sid"],
             "reset_token": row["reset_token"],
             "session_generation": int(row["session_generation"]) if "session_generation" in keys else 1,
+            "writer_epoch": int(row["writer_epoch"]),
             "history_version": int(row["history_version"]) if "history_version" in keys else 0,
             "updated_at": row["updated_at"],
         }
@@ -266,21 +357,19 @@ class MysteryDB:
         tick_seconds: int = 0,
         expected_generation: int | None = None,
         expected_history_version: int | None = None,
+        *,
+        expected_writer_epoch: int | None = None,
+        ttft_ms: float | None = None,
     ) -> dict[str, Any] | None:
         cid = normalize_caller_id(caller_phone)
         trimmed = history[-24:]
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if expected_generation is None:
-                    row = self._get_or_create_in_tx(conn, cid)
-                else:
-                    row = conn.execute(
-                        f"SELECT {_SESSION_COLS} FROM caller_sessions WHERE caller_id = ?", (cid,)
-                    ).fetchone()
-                    if row is None or int(row["session_generation"]) != expected_generation:
-                        conn.rollback()
-                        return None
+                row = self._writable_row(conn, cid, expected_generation, expected_writer_epoch)
+                if row is None:
+                    conn.rollback()
+                    return None
                 curr_ver = int(row["history_version"]) if "history_version" in row.keys() else 0
                 if expected_history_version is not None and curr_ver != expected_history_version:
                     conn.rollback()
@@ -291,6 +380,7 @@ class MysteryDB:
                     """
                     UPDATE caller_sessions
                     SET history_json = ?, remaining_seconds = ?, turn_count = ?,
+                        last_ttft_ms = COALESCE(?, last_ttft_ms),
                         history_version = history_version + 1, updated_at = ?
                     WHERE caller_id = ? AND session_generation = ? AND history_version = ?
                     """,
@@ -298,6 +388,7 @@ class MysteryDB:
                         json.dumps(trimmed),
                         rem,
                         turns,
+                        round(ttft_ms, 1) if ttft_ms is not None else None,
                         utc_now_iso(),
                         cid,
                         int(row["session_generation"]),
@@ -322,20 +413,17 @@ class MysteryDB:
         caller_phone: str,
         line: int,
         expected_generation: int | None = None,
+        *,
+        expected_writer_epoch: int | None = None,
     ) -> dict[str, Any] | None:
         cid = normalize_caller_id(caller_phone)
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if expected_generation is None:
-                    row = self._get_or_create_in_tx(conn, cid)
-                else:
-                    row = conn.execute(
-                        f"SELECT {_SESSION_COLS} FROM caller_sessions WHERE caller_id = ?", (cid,)
-                    ).fetchone()
-                    if row is None or int(row["session_generation"]) != expected_generation:
-                        conn.rollback()
-                        return None
+                row = self._writable_row(conn, cid, expected_generation, expected_writer_epoch)
+                if row is None:
+                    conn.rollback()
+                    return None
                 conn.execute(
                     "UPDATE caller_sessions SET active_line = ?, updated_at = ? WHERE caller_id = ? AND session_generation = ?",
                     (line, utc_now_iso(), cid, int(row["session_generation"])),
@@ -356,20 +444,25 @@ class MysteryDB:
         clue_id: str,
         note: str,
         expected_generation: int | None = None,
+        *,
+        expected_writer_epoch: int | None = None,
+        expected_line: int | None = None,
+        enforce_policy: bool = False,
     ) -> dict[str, Any]:
         cid = normalize_caller_id(caller_phone)
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if expected_generation is None:
-                    row = self._get_or_create_in_tx(conn, cid)
-                else:
-                    row = conn.execute(
-                        f"SELECT {_SESSION_COLS} FROM caller_sessions WHERE caller_id = ?", (cid,)
-                    ).fetchone()
-                    if row is None or int(row["session_generation"]) != expected_generation:
-                        conn.rollback()
-                        return {"ok": False, "stale_generation": True, "clue_id": clue_id}
+                row = self._writable_row(conn, cid, expected_generation, expected_writer_epoch)
+                if row is None:
+                    conn.rollback()
+                    return {"ok": False, "stale_generation": True, "clue_id": clue_id}
+                if enforce_policy or expected_writer_epoch is not None or expected_line is not None:
+                    line = row["active_line"]
+                    if expected_line is not None and line != expected_line:
+                        return {"ok": False, "error": "Active line changed"}
+                    if clue_id not in LINE_CLUES.get(line, ()):
+                        return {"ok": False, "error": "Clue not available on active line"}
                 clues: list[dict[str, str]] = json.loads(row["clues_json"])
                 already = any(c["clue_id"] == clue_id for c in clues)
                 if not already:
@@ -391,24 +484,35 @@ class MysteryDB:
         contradiction_id: str,
         summary: str,
         expected_generation: int | None = None,
+        *,
+        expected_writer_epoch: int | None = None,
+        expected_line: int | None = None,
+        enforce_policy: bool = False,
     ) -> dict[str, Any]:
         cid = normalize_caller_id(caller_phone)
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if expected_generation is None:
-                    row = self._get_or_create_in_tx(conn, cid)
-                else:
-                    row = conn.execute(
-                        f"SELECT {_SESSION_COLS} FROM caller_sessions WHERE caller_id = ?", (cid,)
-                    ).fetchone()
-                    if row is None or int(row["session_generation"]) != expected_generation:
-                        conn.rollback()
-                        return {
-                            "ok": False,
-                            "stale_generation": True,
-                            "contradiction_id": contradiction_id,
-                        }
+                row = self._writable_row(conn, cid, expected_generation, expected_writer_epoch)
+                if row is None:
+                    conn.rollback()
+                    return {
+                        "ok": False,
+                        "stale_generation": True,
+                        "contradiction_id": contradiction_id,
+                    }
+                if enforce_policy or expected_writer_epoch is not None or expected_line is not None:
+                    line = row["active_line"]
+                    if expected_line is not None and line != expected_line:
+                        return {"ok": False, "error": "Active line changed"}
+                    if contradiction_id not in LINE_CONTRADICTIONS.get(line, ()):
+                        return {"ok": False, "error": "Contradiction not available on active line"}
+                    clues = {item["clue_id"] for item in json.loads(row["clues_json"])}
+                    required = CONTRADICTION_PREREQ_CLUES[contradiction_id]
+                    pressure = json.loads(row["stress_json"]).get(str(line), 0)
+                    # X3 requires BOTH the key and permit, or pressure >= 55.
+                    if not required.issubset(clues) and pressure < 55:
+                        return {"ok": False, "error": "Contradiction requires all supporting evidence or higher pressure"}
                 items: list[dict[str, str]] = json.loads(row["contradictions_json"])
                 already = any(c["contradiction_id"] == contradiction_id for c in items)
                 if not already:
@@ -437,20 +541,25 @@ class MysteryDB:
         line_number: int,
         delta: int,
         expected_generation: int | None = None,
+        *,
+        expected_writer_epoch: int | None = None,
+        expected_line: int | None = None,
+        enforce_policy: bool = False,
     ) -> dict[str, Any]:
         cid = normalize_caller_id(caller_phone)
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if expected_generation is None:
-                    row = self._get_or_create_in_tx(conn, cid)
-                else:
-                    row = conn.execute(
-                        f"SELECT {_SESSION_COLS} FROM caller_sessions WHERE caller_id = ?", (cid,)
-                    ).fetchone()
-                    if row is None or int(row["session_generation"]) != expected_generation:
-                        conn.rollback()
-                        return {"ok": False, "stale_generation": True, "line_number": line_number}
+                row = self._writable_row(conn, cid, expected_generation, expected_writer_epoch)
+                if row is None:
+                    conn.rollback()
+                    return {"ok": False, "stale_generation": True, "line_number": line_number}
+                if enforce_policy or expected_writer_epoch is not None or expected_line is not None:
+                    line = row["active_line"]
+                    if expected_line is not None and line != expected_line:
+                        return {"ok": False, "error": "Active line changed"}
+                    if line_number != line:
+                        return {"ok": False, "error": "Pressure must apply to the active line"}
                 stress: dict[str, int] = json.loads(row["stress_json"])
                 key = str(line_number)
                 new_val = max(0, min(100, int(stress.get(key, 20)) + delta))
@@ -467,21 +576,20 @@ class MysteryDB:
                 raise
 
     def increment_barge_in(
-        self, caller_phone: str, expected_generation: int | None = None
+        self,
+        caller_phone: str,
+        expected_generation: int | None = None,
+        *,
+        expected_writer_epoch: int | None = None,
     ) -> dict[str, Any] | None:
         cid = normalize_caller_id(caller_phone)
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if expected_generation is None:
-                    row = self._get_or_create_in_tx(conn, cid)
-                else:
-                    row = conn.execute(
-                        f"SELECT {_SESSION_COLS} FROM caller_sessions WHERE caller_id = ?", (cid,)
-                    ).fetchone()
-                    if row is None or int(row["session_generation"]) != expected_generation:
-                        conn.rollback()
-                        return None
+                row = self._writable_row(conn, cid, expected_generation, expected_writer_epoch)
+                if row is None:
+                    conn.rollback()
+                    return None
                 conn.execute(
                     "UPDATE caller_sessions SET barge_in_count = barge_in_count + 1, updated_at = ? WHERE caller_id = ? AND session_generation = ?",
                     (utc_now_iso(), cid, int(row["session_generation"])),
@@ -501,6 +609,8 @@ class MysteryDB:
         caller_phone: str,
         ttft_ms: float | None,
         expected_generation: int | None = None,
+        *,
+        expected_writer_epoch: int | None = None,
     ) -> None:
         if ttft_ms is None:
             return
@@ -508,16 +618,13 @@ class MysteryDB:
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if expected_generation is None:
-                    conn.execute(
-                        "UPDATE caller_sessions SET last_ttft_ms = ?, updated_at = ? WHERE caller_id = ?",
-                        (round(ttft_ms, 1), utc_now_iso(), cid),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE caller_sessions SET last_ttft_ms = ?, updated_at = ? WHERE caller_id = ? AND session_generation = ?",
-                        (round(ttft_ms, 1), utc_now_iso(), cid, expected_generation),
-                    )
+                conn.execute(
+                    "UPDATE caller_sessions SET last_ttft_ms = ?, updated_at = ? WHERE caller_id = ? "
+                    "AND (? IS NULL OR session_generation = ?) AND (? IS NULL OR writer_epoch = ?) "
+                    "AND (remaining_seconds > 0 OR verdict_json IS NOT NULL)",
+                    (round(ttft_ms, 1), utc_now_iso(), cid, expected_generation, expected_generation,
+                     expected_writer_epoch, expected_writer_epoch),
+                )
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -528,21 +635,20 @@ class MysteryDB:
         caller_phone: str,
         verdict: dict[str, Any],
         expected_generation: int | None = None,
+        *,
+        expected_writer_epoch: int | None = None,
     ) -> None:
         cid = normalize_caller_id(caller_phone)
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if expected_generation is None:
-                    conn.execute(
-                        "UPDATE caller_sessions SET verdict_json = ?, updated_at = ? WHERE caller_id = ?",
-                        (json.dumps(verdict), utc_now_iso(), cid),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE caller_sessions SET verdict_json = ?, updated_at = ? WHERE caller_id = ? AND session_generation = ?",
-                        (json.dumps(verdict), utc_now_iso(), cid, expected_generation),
-                    )
+                conn.execute(
+                    "UPDATE caller_sessions SET verdict_json = ?, updated_at = ? WHERE caller_id = ? "
+                    "AND (? IS NULL OR session_generation = ?) AND (? IS NULL OR writer_epoch = ?) "
+                    "AND (remaining_seconds > 0 OR verdict_json IS NOT NULL)",
+                    (json.dumps(verdict), utc_now_iso(), cid, expected_generation, expected_generation,
+                     expected_writer_epoch, expected_writer_epoch),
+                )
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -553,22 +659,18 @@ class MysteryDB:
         caller_phone: str,
         verdict: dict[str, Any],
         expected_generation: int | None = None,
+        *,
+        expected_writer_epoch: int | None = None,
     ) -> bool:
         cid = normalize_caller_id(caller_phone)
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if expected_generation is None:
-                    row = self._get_or_create_in_tx(conn, cid)
-                    target_gen = int(row["session_generation"])
-                else:
-                    row = conn.execute(
-                        f"SELECT {_SESSION_COLS} FROM caller_sessions WHERE caller_id = ?", (cid,)
-                    ).fetchone()
-                    if row is None or int(row["session_generation"]) != expected_generation:
-                        conn.rollback()
-                        return False
-                    target_gen = expected_generation
+                row = self._writable_row(conn, cid, expected_generation, expected_writer_epoch)
+                if row is None:
+                    conn.rollback()
+                    return False
+                target_gen = row["session_generation"]
                 cur = conn.execute(
                     """
                     UPDATE caller_sessions
@@ -591,24 +693,21 @@ class MysteryDB:
         reasoning: str,
         evaluator: Callable[..., dict[str, Any]],
         expected_generation: int | None = None,
+        *,
+        expected_writer_epoch: int | None = None,
     ) -> dict[str, Any]:
         cid = normalize_caller_id(caller_phone)
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if expected_generation is None:
-                    row = self._get_or_create_in_tx(conn, cid)
-                else:
-                    row = conn.execute(
-                        f"SELECT {_SESSION_COLS} FROM caller_sessions WHERE caller_id = ?", (cid,)
-                    ).fetchone()
-                    if row is None or int(row["session_generation"]) != expected_generation:
-                        conn.rollback()
-                        return {
-                            "ok": False,
-                            "stale_generation": True,
-                            "message": "Session was reset; stale verdict rejected.",
-                        }
+                row = self._writable_row(conn, cid, expected_generation, expected_writer_epoch)
+                if row is None:
+                    conn.rollback()
+                    return {
+                        "ok": False,
+                        "stale_generation": True,
+                        "message": "Session was reset; stale verdict rejected.",
+                    }
                 if row["verdict_json"] is not None:
                     existing = json.loads(row["verdict_json"])
                     conn.rollback()
@@ -680,8 +779,9 @@ class MysteryDB:
                     conn.rollback()
                     return None
                 if call_sid:
+                    self._invalidate_writer(cid)
                     conn.execute(
-                        "UPDATE caller_sessions SET last_call_sid = ?, updated_at = ? WHERE caller_id = ? AND session_generation = ?",
+                        "UPDATE caller_sessions SET last_call_sid = ?, writer_epoch = writer_epoch + 1, updated_at = ? WHERE caller_id = ? AND session_generation = ?",
                         (call_sid, now, cid, int(row["session_generation"])),
                     )
                     row = conn.execute(
@@ -716,6 +816,7 @@ class MysteryDB:
                     conn.rollback()
                     return None
                 next_gen = (int(row["session_generation"]) if row is not None else 0) + 1
+                self._invalidate_writer(cid)
                 conn.execute("DELETE FROM caller_sessions WHERE caller_id = ?", (cid,))
                 conn.execute("DELETE FROM session_events WHERE caller_id = ?", (cid,))
                 conn.execute(
@@ -752,6 +853,7 @@ class MysteryDB:
                     (cid,),
                 ).fetchone()
                 next_gen = (int(row["session_generation"]) if row is not None else 0) + 1
+                self._invalidate_writer(cid)
                 conn.execute("DELETE FROM caller_sessions WHERE caller_id = ?", (cid,))
                 conn.execute("DELETE FROM session_events WHERE caller_id = ?", (cid,))
                 conn.execute(
@@ -782,6 +884,20 @@ class MysteryDB:
             ).fetchall()
         return [self._decode(r) for r in rows]
 
+    @staticmethod
+    def _insert_event(
+        conn: sqlite3.Connection, cid: str, call_sid: str, event_type: str, payload: dict[str, Any],
+    ) -> None:
+        conn.execute(
+            "INSERT INTO session_events (caller_id, call_sid, event_type, payload_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (cid, call_sid, event_type, json.dumps(payload), utc_now_iso()),
+        )
+        conn.execute(
+            "DELETE FROM session_events WHERE id <= "
+            "(SELECT id FROM session_events ORDER BY id DESC LIMIT 1 OFFSET 2000)"
+        )
+
     def log_event(
         self,
         caller_phone: str,
@@ -789,26 +905,27 @@ class MysteryDB:
         event_type: str,
         payload: dict[str, Any],
         expected_generation: int | None = None,
+        *,
+        expected_writer_epoch: int | None = None,
     ) -> bool:
         cid = normalize_caller_id(caller_phone)
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if expected_generation is not None:
+                if expected_generation is not None or expected_writer_epoch is not None:
                     row = conn.execute(
-                        "SELECT session_generation FROM caller_sessions WHERE caller_id = ?",
+                        "SELECT session_generation, writer_epoch, last_call_sid FROM caller_sessions WHERE caller_id = ?",
                         (cid,),
                     ).fetchone()
-                    if row is None or int(row["session_generation"]) != expected_generation:
+                    if (
+                        row is None
+                        or (expected_generation is not None and row["session_generation"] != expected_generation)
+                        or (expected_writer_epoch is not None and row["writer_epoch"] != expected_writer_epoch)
+                        or (row["last_call_sid"] and row["last_call_sid"] != call_sid)
+                    ):
                         conn.rollback()
                         return False
-                conn.execute(
-                    "INSERT INTO session_events (caller_id, call_sid, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (cid, call_sid, event_type, json.dumps(payload), utc_now_iso()),
-                )
-                conn.execute(
-                    "DELETE FROM session_events WHERE id NOT IN (SELECT id FROM session_events ORDER BY id DESC LIMIT 2000)"
-                )
+                self._insert_event(conn, cid, call_sid, event_type, payload)
                 conn.commit()
                 return True
             except Exception:
@@ -827,6 +944,7 @@ class MysteryDB:
         *,
         expected_generation: int,
         expected_history_version: int,
+        expected_writer_epoch: int | None = None,
     ) -> dict[str, Any] | None:
         cid = normalize_caller_id(caller_phone)
         trimmed = history[-24:]
@@ -834,13 +952,10 @@ class MysteryDB:
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                row = conn.execute(
-                    f"SELECT {_SESSION_COLS} FROM caller_sessions WHERE caller_id = ?",
-                    (cid,),
-                ).fetchone()
+                row = self._writable_row(conn, cid, expected_generation, expected_writer_epoch)
                 if (
                     row is None
-                    or int(row["session_generation"]) != expected_generation
+                    or (row["last_call_sid"] and row["last_call_sid"] != call_sid)
                     or int(row["history_version"]) != expected_history_version
                 ):
                     conn.rollback()
@@ -871,15 +986,9 @@ class MysteryDB:
                 if cur.rowcount != 1:
                     conn.rollback()
                     return None
-                conn.execute(
-                    "INSERT INTO session_events (caller_id, call_sid, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (
-                        cid,
-                        call_sid,
-                        "interrupt",
-                        json.dumps({"utteranceUntilInterrupt": utterance[:240], "durationUntilInterruptMs": duration_ms}),
-                        now,
-                    ),
+                self._insert_event(
+                    conn, cid, call_sid, "interrupt",
+                    {"utteranceUntilInterrupt": utterance[:240], "durationUntilInterruptMs": duration_ms},
                 )
                 updated = conn.execute(
                     f"SELECT {_SESSION_COLS} FROM caller_sessions WHERE caller_id = ?",
@@ -980,38 +1089,58 @@ class MysteryDB:
             ).fetchone()
         return int(row[0])
 
-    def store_twiml_handshake(
-        self,
-        call_sid: str,
-        from_phone: str,
-        to_phone: str,
-        direction: str,
-        stir_verstat: str,
-        token_hash: str,
-        expires_at: int,
-    ) -> None:
-        now = utc_now_iso()
-        with self._lock, closing(self._connect()) as conn:
+    def admit_call(
+        self, call_sid: str, from_phone: str, to_phone: str, direction: str,
+        stir_verstat: str, token_hash: str, now_ts: int, *, max_daily: int = 120,
+        cooldown_sec: int = 5, account_sid: str = "",
+    ) -> int | None:
+        """Reserve one slot per SID. Retries only recover the original unused grant."""
+        now = datetime.fromtimestamp(now_ts, timezone.utc)
+        today = now.date().isoformat()
+        expires = now_ts + 300
+        binding = (from_phone, to_phone, direction, stir_verstat, account_sid)
+        with self._lock, closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO twiml_handshakes
-                        (call_sid, from_phone, to_phone, direction, stir_verstat, token_hash, expires_at, consumed, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-                    """,
-                    (call_sid, from_phone, to_phone, direction, stir_verstat, token_hash, int(expires_at), now),
-                )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
+            # Keep spent and expired grants for at least a full day.
+            conn.execute("DELETE FROM twiml_handshakes WHERE expires_at < ?", (now_ts - 86400,))
+            old = conn.execute(
+                "SELECT from_phone,to_phone,direction,stir_verstat,account_sid,expires_at,consumed "
+                "FROM twiml_handshakes WHERE call_sid = ?", (call_sid,),
+            ).fetchone()
+            if old:
+                if tuple(old[:5]) != binding or old["consumed"] or old["expires_at"] < now_ts:
+                    return None
+                return int(old["expires_at"])
+            conn.execute("DELETE FROM inbound_calls WHERE date_utc < ? AND created_ts < ?",
+                         (today, now_ts - cooldown_sec))
+            if conn.execute("SELECT COUNT(*) FROM inbound_calls WHERE date_utc=?", (today,)).fetchone()[0] >= max_daily:
+                return None
+            if direction.startswith("inbound") and from_phone and conn.execute(
+                "SELECT 1 FROM inbound_calls WHERE from_phone=? AND created_ts>?",
+                (from_phone, now_ts - cooldown_sec),
+            ).fetchone():
+                return None
+            if conn.execute("SELECT 1 FROM inbound_calls WHERE call_id=?", (call_sid,)).fetchone():
+                return None
+            if not conn.execute(
+                "INSERT OR IGNORE INTO admitted_call_digests VALUES (?)",
+                (hashlib.sha256(call_sid.encode("utf-8")).digest(),),
+            ).rowcount:
+                return None
+            conn.execute("INSERT INTO inbound_calls (call_id,from_phone,date_utc,created_ts) VALUES (?,?,?,?)",
+                         (call_sid, from_phone, today, now_ts))
+            conn.execute(
+                "INSERT INTO twiml_handshakes "
+                "(call_sid,from_phone,to_phone,direction,stir_verstat,account_sid,token_hash,expires_at,consumed,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,0,?)",
+                (call_sid, *binding, token_hash, expires, now.isoformat(timespec="seconds")),
+            )
+            return expires
 
     def consume_twiml_handshake(self, call_sid: str, token_hash: str, now_ts: int) -> dict[str, Any] | None:
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute("DELETE FROM twiml_handshakes WHERE expires_at < ?", (int(now_ts) - 600,))
                 cur = conn.execute(
                     """
                     UPDATE twiml_handshakes
@@ -1024,7 +1153,7 @@ class MysteryDB:
                     conn.rollback()
                     return None
                 row = conn.execute(
-                    "SELECT call_sid, from_phone, to_phone, direction, stir_verstat FROM twiml_handshakes WHERE call_sid = ?",
+                    "SELECT call_sid, from_phone, to_phone, direction, stir_verstat, account_sid FROM twiml_handshakes WHERE call_sid = ?",
                     (call_sid,),
                 ).fetchone()
                 conn.commit()
@@ -1039,41 +1168,8 @@ class MysteryDB:
             "to_phone": str(row["to_phone"]),
             "direction": str(row["direction"]),
             "stir_verstat": str(row["stir_verstat"]),
+            "account_sid": str(row["account_sid"]),
         }
-
-    def reserve_inbound_call(
-        self, call_id: str, from_phone: str, max_daily: int = 120, cooldown_sec: int = 5
-    ) -> tuple[bool, str]:
-        now_dt = datetime.now(timezone.utc)
-        today = now_dt.strftime("%Y-%m-%d")
-        now_ts = now_dt.timestamp()
-        with self._lock, closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute("DELETE FROM inbound_calls WHERE date_utc < ?", (today,))
-                daily_count = int(
-                    conn.execute("SELECT COUNT(*) FROM inbound_calls WHERE date_utc = ?", (today,)).fetchone()[0]
-                )
-                if daily_count >= max_daily:
-                    conn.rollback()
-                    return False, "daily_cap"
-                if from_phone and cooldown_sec > 0:
-                    last_row = conn.execute(
-                        "SELECT MAX(created_ts) AS ts FROM inbound_calls WHERE from_phone = ?",
-                        (from_phone,),
-                    ).fetchone()
-                    if last_row and last_row["ts"] is not None and (now_ts - float(last_row["ts"])) < cooldown_sec:
-                        conn.rollback()
-                        return False, "cooldown"
-                conn.execute(
-                    "INSERT OR REPLACE INTO inbound_calls (call_id, from_phone, date_utc, created_ts) VALUES (?, ?, ?, ?)",
-                    (call_id, from_phone, today, now_ts),
-                )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-        return True, call_id
 
     def seconds_since_last_outbound(self, target_phone: str) -> float | None:
         now_ts = datetime.now(timezone.utc).timestamp()

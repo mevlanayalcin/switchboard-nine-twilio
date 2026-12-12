@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import math
 from typing import Any, Awaitable, Callable
 
 from app.db import MysteryDB
 from app.story import (
     CHARACTERS,
     CLUES,
-    CONTRADICTION_PREREQ_CLUES,
     CONTRADICTIONS,
-    LINE_CLUES,
-    LINE_CONTRADICTIONS,
     evaluate_verdict,
 )
 
@@ -32,7 +28,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "name": "log_contradiction",
-        "description": "Record a cross-line contradiction (X1, X2, or X3) when the caller confronts a suspect with conflicting evidence.",
+        "description": "Record a cross-line contradiction (X1, X2, or X3) when the caller confronts a suspect with conflicting evidence. Requires X1: C3, X2: C1, X3: both C2 and C6, or active suspect stress of at least 55.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -147,10 +143,14 @@ class MysteryToolExecutor:
         db: MysteryDB,
         on_switch_line: Callable[[int], Awaitable[bool | None]] | None = None,
         on_state_change: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        *,
+        can_execute: Callable[[], bool] | None = None,
     ) -> None:
         self.db = db
         self.on_switch_line = on_switch_line
         self.on_state_change = on_state_change
+        self.writer_epoch: int | None = None
+        self.can_execute = can_execute
 
     async def execute(
         self,
@@ -161,23 +161,22 @@ class MysteryToolExecutor:
         *,
         active_line: int | None = None,
     ) -> dict[str, Any]:
+        if self.can_execute is not None and not self.can_execute():
+            return {"ok": False, "stale_generation": True, "error": "Case closed or superseded"}
         if name == "reveal_clue":
             cid = _safe_utf8_str(args.get("clue_id"), "", 16).upper()
             if cid not in CLUES:
                 return {"ok": False, "error": f"Unknown clue_id {cid}"}
-            sess = await asyncio.to_thread(self.db.get_session, caller_phone)
-            if expected_generation is not None and (sess is None or int(sess["session_generation"]) != expected_generation):
-                return {"ok": False, "stale_generation": True, "error": "Session was reset; stale reveal rejected."}
-            line = active_line if active_line is not None else (int(sess["active_line"]) if sess else 1)
-            if cid not in LINE_CLUES.get(line, frozenset()):
-                return {"ok": False, "error": "Clue not available on active line"}
             note = _safe_utf8_str(args.get("discovery_note"), CLUES[cid]["fact"], 300)
             result = await asyncio.to_thread(
                 self.db.reveal_clue,
                 caller_phone,
                 cid,
                 note,
+                enforce_policy=True,
+                expected_line=active_line,
                 expected_generation=expected_generation,
+                expected_writer_epoch=self.writer_epoch,
             )
             if result.get("ok"):
                 result["title"] = CLUES[cid]["title"]
@@ -186,28 +185,16 @@ class MysteryToolExecutor:
             xid = _safe_utf8_str(args.get("contradiction_id"), "", 16).upper()
             if xid not in CONTRADICTIONS:
                 return {"ok": False, "error": f"Unknown contradiction_id {xid}"}
-            sess = await asyncio.to_thread(self.db.get_session, caller_phone)
-            if expected_generation is not None and (sess is None or int(sess["session_generation"]) != expected_generation):
-                return {"ok": False, "stale_generation": True, "error": "Session was reset; stale contradiction rejected."}
-            line = active_line if active_line is not None else (int(sess["active_line"]) if sess else 1)
-            if xid not in LINE_CONTRADICTIONS.get(line, frozenset()):
-                return {"ok": False, "error": "Contradiction not available on active line"}
-            discovered = {
-                c.get("clue_id")
-                for c in (sess.get("clues") if sess and isinstance(sess.get("clues"), list) else [])
-                if isinstance(c, dict)
-            }
-            prereqs = CONTRADICTION_PREREQ_CLUES.get(xid, frozenset())
-            stress_val = int((sess.get("stress") or {}).get(str(line), 0)) if sess else 0
-            if not ((discovered & prereqs) or stress_val >= 55):
-                return {"ok": False, "error": "Contradiction requires supporting evidence or higher pressure"}
             summary = _safe_utf8_str(args.get("summary"), CONTRADICTIONS[xid]["summary"], 300)
             result = await asyncio.to_thread(
                 self.db.log_contradiction,
                 caller_phone,
                 xid,
                 summary,
+                enforce_policy=True,
+                expected_line=active_line,
                 expected_generation=expected_generation,
+                expected_writer_epoch=self.writer_epoch,
             )
             if result.get("ok"):
                 result["title"] = CONTRADICTIONS[xid]["title"]
@@ -223,7 +210,10 @@ class MysteryToolExecutor:
                 caller_phone,
                 raw_line,
                 raw_delta,
+                enforce_policy=True,
+                expected_line=active_line,
                 expected_generation=expected_generation,
+                expected_writer_epoch=self.writer_epoch,
             )
             if result.get("ok"):
                 result["character"] = CHARACTERS[raw_line].name
@@ -236,6 +226,11 @@ class MysteryToolExecutor:
                 res_sw = await self.on_switch_line(raw_target)
                 if res_sw is False:
                     switched = False
+            else:
+                switched = await asyncio.to_thread(
+                    self.db.set_active_line, caller_phone, raw_target,
+                    expected_generation=expected_generation, expected_writer_epoch=self.writer_epoch,
+                ) is not None
             if not switched:
                 result = {
                     "ok": False,
@@ -261,6 +256,7 @@ class MysteryToolExecutor:
                 _safe_utf8_str(args.get("reasoning"), "", 500),
                 evaluate_verdict,
                 expected_generation=expected_generation,
+                expected_writer_epoch=self.writer_epoch,
             )
         else:
             result = {"ok": False, "error": f"Unknown tool: {name}"}
